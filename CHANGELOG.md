@@ -7,6 +7,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ### Added
 
+- Ergo weights and MoE kernel v2 ([docs/ERGO_WEIGHTS.md](docs/ERGO_WEIGHTS.md)). `trnrt/models/ergo_weights.py` reads
+  the released MXFP4 checkpoint (checks every name, dtype and shape) and cuts a layer for any of the 64 ranks, and
+  `tools/pack_ergo_tp64.py` writes the per-rank files one layer at a time. `trnrt/kernels/ergo_moe_mxfp4_v2.py` is the
+  v1 MoE kernel's maths with wide decode tiles and one PSUM accumulation. The compiler counts 3.9x fewer instructions
+  per core for a decode layer (2,394 against 9,267 at 1 user) with no spills, and the simulator output equals v1's. On
+  a trn2.48xlarge one decode layer runs 28 to 37 percent faster than with v1 (chained, 1 to 16 users; random weights).
+  `tools/bench_ergo_gate1_trn2.py` gains `--moe v1|v2` (default v1), `--save-output`, and two diagnostic switches
+  (`ERGO_DEBUG_IDX`, `ERGO_FIXED_IDX`) that change the graph only when set.
+
 - `benchmarks/`: the recipe behind each published trn2 point, one row per point with the build that serves it and the
   date of its published run. It includes a script to compile each build and one to serve a point on one engine of 8
   chips. It also has the AgentX client and scorer (InferenceX's definitions, at SemiAnalysis's rate and at AWS's

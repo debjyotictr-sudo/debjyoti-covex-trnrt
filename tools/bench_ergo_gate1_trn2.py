@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 # LNL keys custom calls by their static arguments. Include the NKI bodies so
 # capture and device use a new key after a kernel edit.
-from trnrt.kernels import ergo_gqa, ergo_moe_mxfp4
+from trnrt.kernels import ergo_gqa, ergo_moe_mxfp4, ergo_moe_mxfp4_v2
 from trnrt.kernels.ergo_gqa import (
     HEAD_DIM,
     KV_BLOCK,
@@ -38,6 +38,7 @@ from trnrt.kernels.ergo_moe_mxfp4 import (
     prepare_nki_tables,
     run_ergo_moe_mxfp4,
 )
+from trnrt.kernels.ergo_moe_mxfp4_v2 import ergo_moe_mxfp4_v2_kernel, pack_rank_mxfp4_weights_v2
 from trnrt.kernels.shell import kernel_rev
 from trnrt.models.ergo import (
     MXFP4_BLOCK,
@@ -48,6 +49,9 @@ from trnrt.models.ergo import (
 
 GQA_REV = kernel_rev(ergo_gqa.__file__, "    def ergo_gqa_decode_kernel(", "    ergo_gqa_decode_kernel = None")
 MOE_REV = kernel_rev(ergo_moe_mxfp4.__file__, "    def ergo_moe_mxfp4_kernel(", "    ergo_moe_mxfp4_kernel = None")
+MOE_V2_REV = kernel_rev(
+    ergo_moe_mxfp4_v2.__file__, "    def ergo_moe_mxfp4_v2_kernel(", "    ergo_moe_mxfp4_v2_kernel = None"
+)
 
 
 def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -63,6 +67,7 @@ def _build_synthetic_rank_shard(
     intermediate_per_rank: int = 64,
     shared_per_rank: int = 128,
     seed: int = 0,
+    moe: str = "v1",
 ) -> dict[str, torch.Tensor]:
     """Allocate a single TP=64 packed rank shard directly without materializing all 64 ranks on host."""
     gen = torch.Generator().manual_seed(seed)
@@ -86,7 +91,7 @@ def _build_synthetic_rank_shard(
         "down_proj": dn_u8,
         "down_proj_scale": dn_sc,
     }
-    packed = pack_rank_mxfp4_weights(raw)
+    packed = (pack_rank_mxfp4_weights_v2 if moe == "v2" else pack_rank_mxfp4_weights)(raw)
     router_gen = torch.Generator().manual_seed(1234)  # TP ranks must select the same experts.
     packed["gate_kernel"] = (torch.randn((hidden_dim, num_experts), generator=router_gen) * 0.02).to(torch.bfloat16)
     packed["router_bias"] = torch.randn((num_experts,), generator=router_gen, dtype=torch.float32) * 0.02
@@ -110,11 +115,13 @@ class ErgoGate1DecodeLayer(nn.Module):
         *,
         is_local: bool = True,
         tp_world: int = 64,
+        moe: str = "v1",
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.is_local = is_local
-        if ergo_gqa_decode_kernel is None or ergo_moe_mxfp4_kernel is None:
+        self.moe = moe
+        if ergo_gqa_decode_kernel is None or ergo_moe_mxfp4_kernel is None or ergo_moe_mxfp4_v2_kernel is None:
             raise RuntimeError("nki package is required for the Ergo gate")
         if tp_world != 64 or not dist.is_initialized() or dist.get_world_size() != 64:
             raise RuntimeError("Gate 1 requires a TP=64 group")
@@ -174,22 +181,40 @@ class ErgoGate1DecodeLayer(nn.Module):
             self.cfg.num_experts_per_tok,
             self.cfg.moe_routed_scaling_factor,
         )
+        if os.environ.get("ERGO_FIXED_IDX") == "1":  # experiment: same experts whatever the router says
+            fixed = (torch.arange(self.cfg.num_experts_per_tok, device=idx.device) * 31 + 5) % self.cfg.num_experts
+            idx = fixed.to(idx.dtype).unsqueeze(0).expand(tokens, -1).contiguous()
         c_tiles = self.up_u8.shape[2] // 32
         x_ct = h_mid.view(tokens, c_tiles, 128).permute(2, 1, 0).reshape(128, c_tiles * tokens).contiguous()
-        routed_n = wrap_nki(ergo_moe_mxfp4_kernel)[platform.nki_grid()](
-            x_ct=x_ct,
-            idx_i32=idx.to(torch.int32),
-            up_u8=self.up_u8,
-            up_sc=self.up_sc,
-            dn_u8=self.dn_u8,
-            dn_sc=self.dn_sc,
-            lut_e2m1=self.lut_e2m1,
-            lut_e8m0=self.lut_e8m0,
-            oh4_bf16=self.oh4_bf16,
-            sh32_bf16=self.sh32_bf16,
-            rev=MOE_REV,
-        )
-        partials = routed_n.permute(0, 2, 1).contiguous().view(tokens, self.cfg.num_experts_per_tok, h_dim)
+        if self.moe == "v2":
+            routed_n = wrap_nki(ergo_moe_mxfp4_v2_kernel)[platform.nki_grid()](
+                x_ct=x_ct,
+                idx_i32=idx.to(torch.int32),
+                up_u8=self.up_u8,
+                up_sc=self.up_sc,
+                dn_u8=self.dn_u8,
+                dn_sc=self.dn_sc,
+                lut_e2m1=self.lut_e2m1,
+                lut_e8m0=self.lut_e8m0,
+                oh4_bf16=self.oh4_bf16,
+                rev=MOE_V2_REV,
+            )
+            partials = routed_n.view(tokens, self.cfg.num_experts_per_tok, h_dim)  # v2 writes [pairs, 1, H] rows
+        else:
+            routed_n = wrap_nki(ergo_moe_mxfp4_kernel)[platform.nki_grid()](
+                x_ct=x_ct,
+                idx_i32=idx.to(torch.int32),
+                up_u8=self.up_u8,
+                up_sc=self.up_sc,
+                dn_u8=self.dn_u8,
+                dn_sc=self.dn_sc,
+                lut_e2m1=self.lut_e2m1,
+                lut_e8m0=self.lut_e8m0,
+                oh4_bf16=self.oh4_bf16,
+                sh32_bf16=self.sh32_bf16,
+                rev=MOE_REV,
+            )
+            partials = routed_n.permute(0, 2, 1).contiguous().view(tokens, self.cfg.num_experts_per_tok, h_dim)
         expert_partial = funcol.all_reduce(partials, "sum", self.group)
 
         su = h_mid @ self.shared_up_proj
@@ -205,7 +230,10 @@ class ErgoGate1DecodeLayer(nn.Module):
         exp_scales = self.expert_output_norm_scale[idx].float()
         routed_out = torch.sum((flat_normed * exp_scales).to(torch.bfloat16).float() * weights.unsqueeze(-1), dim=1)
         shared_out = F.rms_norm(shared_partial.float(), (h_dim,), self.shared_norm.float(), self.cfg.rms_norm_eps)
-        return h_mid + (routed_out + shared_out).to(torch.bfloat16)
+        final = h_mid + (routed_out + shared_out).to(torch.bfloat16)
+        if os.environ.get("ERGO_DEBUG_IDX") == "1":  # diagnostic only: append the chosen expert ids to each row
+            return torch.cat([final.float(), idx.float()], dim=1)
+        return final
 
 
 def run_cpu_check(
@@ -372,7 +400,7 @@ def _parse_compile_log(log_text: str) -> dict[str, int]:
 
 
 def run_cpu_compile(
-    meta_config: Path, *, cache_dir: Path, cases: list[tuple[int, int]], world_size: int
+    meta_config: Path, *, cache_dir: Path, cases: list[tuple[int, int]], world_size: int, moe: str = "v1"
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.compile import cache
@@ -389,9 +417,9 @@ def run_cpu_compile(
     import libtorch_neuronx_lite  # noqa: F401
 
     cfg = ErgoConfig.from_json(meta_config)
-    shard = _build_synthetic_rank_shard(cfg.hidden_size, cfg.num_experts)
+    shard = _build_synthetic_rank_shard(cfg.hidden_size, cfg.num_experts, moe=moe)
     dev = torch.device("meta")
-    layer = ErgoGate1DecodeLayer(cfg, shard, prepare_nki_tables(dev), tp_world=world_size).to(dev)
+    layer = ErgoGate1DecodeLayer(cfg, shard, prepare_nki_tables(dev), tp_world=world_size, moe=moe).to(dev)
     compiled = _compile_layer(layer, backend())
     CAPTURED.clear()
     key_to_case: dict[str, tuple[int, int]] = {}
@@ -460,6 +488,8 @@ def run_device_bench(
     chain: int,
     world_size: int,
     cache_dir: Path,
+    moe: str = "v1",
+    save_dir: Path | None = None,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.engine import tp
@@ -484,8 +514,8 @@ def run_device_bench(
 
         dev = torch.device("neuron:0")  # one visible logical core per process
         cfg = ErgoConfig.from_json(meta_config)
-        shard = _build_synthetic_rank_shard(cfg.hidden_size, cfg.num_experts, seed=rank)
-        layer = ErgoGate1DecodeLayer(cfg, shard, prepare_nki_tables(), tp_world=world_size).to(dev)
+        shard = _build_synthetic_rank_shard(cfg.hidden_size, cfg.num_experts, seed=rank, moe=moe)
+        layer = ErgoGate1DecodeLayer(cfg, shard, prepare_nki_tables(), tp_world=world_size, moe=moe).to(dev)
         compiled = _compile_layer(layer, canonical_neuron_backend())
         results = {}
         for bsz, length in cases:
@@ -502,6 +532,10 @@ def run_device_bench(
                     host = compiled(x, k_d, v_d, m_d).cpu()  # blocking copy waits for the NEFF
                 if not torch.isfinite(host).all():
                     raise RuntimeError(f"Nonfinite warmup output on B={bsz} KV={length}")
+                if save_dir is not None and rank == 0:
+                    # Same inputs and weights for v1 and v2, so their outputs can be compared across two runs.
+                    save_dir.mkdir(parents=True, exist_ok=True)
+                    torch.save(host.float().clone(), save_dir / f"{moe}_b{bsz}_kv{length}.pt")
                 times = []
                 for _ in range(iters):
                     # Gloo barrier on a CPU tensor avoids PyTorch PrivateUse1HooksInterface lookup.
@@ -584,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chain", type=int, default=8)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--iters", type=int, default=10)
+    ap.add_argument("--moe", choices=("v1", "v2"), default="v1", help="MoE kernel for cpu-compile and device")
+    ap.add_argument("--save-output", type=Path, default=None, help="device mode: save rank 0's output per case here")
     args = ap.parse_args(argv)
     if args.mode == "cpu-check":
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
@@ -595,7 +631,9 @@ def main(argv: list[str] | None = None) -> int:
         res = run_cpu_check(args.config, hidden_dim=args.hidden, num_experts=args.experts, simulate_nki=not args.no_sim)
         rc = 0 if res["parity_pass"] else 1
     elif args.mode == "cpu-compile":
-        rc, res = run_cpu_compile(args.config, cache_dir=args.cache_dir, cases=cases, world_size=args.world)
+        rc, res = run_cpu_compile(
+            args.config, cache_dir=args.cache_dir, cases=cases, world_size=args.world, moe=args.moe
+        )
     else:
         rc, res = run_device_bench(
             args.config,
@@ -605,6 +643,8 @@ def main(argv: list[str] | None = None) -> int:
             chain=args.chain,
             world_size=args.world,
             cache_dir=args.cache_dir,
+            moe=args.moe,
+            save_dir=args.save_output,
         )
 
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)
