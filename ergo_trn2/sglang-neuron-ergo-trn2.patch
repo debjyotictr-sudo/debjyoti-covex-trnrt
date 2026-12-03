@@ -1,0 +1,2326 @@
+diff --git a/sglang_neuron/models/ergo/decode/attn.py b/sglang_neuron/models/ergo/decode/attn.py
+index 29bf25d..aca4fa5 100644
+--- a/sglang_neuron/models/ergo/decode/attn.py
++++ b/sglang_neuron/models/ergo/decode/attn.py
+@@ -28,6 +28,8 @@ import nki.collectives as ncc
+ import nki.isa as nisa
+ import nki.language as nl
+ 
++from ..kernels.mx_common import has_vector_exp
++
+ P = 128
+ KB = 512          # keys per global-loop block (one fp32 PSUM bank of scores)
+ RING = 1024       # local-layer ring positions per request
+@@ -51,6 +53,8 @@ LOC_OUT_GATHER = _os.environ.get("ERGO_LOC_OUT_GATHER", "1") == "1"
+ # reset_reduce: no accumulator chained across instructions) instead of the Scalar engine's activation; ulp-level
+ # different numerics (ERGO_DEC_VEXP=1; 2: also the merges' exp(M - Mnew) / exp(M_k - max); off by default)
+ VEXP_LVL = int(_os.environ.get("ERGO_DEC_VEXP", "0"))
++if VEXP_LVL and not has_vector_exp():    # no nisa.exponential on trn2
++    VEXP_LVL = 0
+ VEXP = VEXP_LVL >= 1
+ VEXP_MERGE = VEXP_LVL >= 2
+ 
+diff --git a/sglang_neuron/models/ergo/decode/moe.py b/sglang_neuron/models/ergo/decode/moe.py
+index 0f7ec2e..4b7ca39 100644
+--- a/sglang_neuron/models/ergo/decode/moe.py
++++ b/sglang_neuron/models/ergo/decode/moe.py
+@@ -24,7 +24,8 @@ import nki.language as nl
+ 
+ from ..kernels.fixed_order import ar_fixed
+ from ..kernels.moe_device import _reg_of, _staged
+-from ..kernels.mx_common import P, TILE, quant_rows_kmajor, w_x4
++from ..kernels import experts_dq as dq
++from ..kernels.mx_common import P, TILE, quant_rows_kmajor, use_dequant, w_x4
+ 
+ import os as _os
+ 
+@@ -154,7 +155,15 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
+     nt_i = dn_w.shape[2]
+     Hs = dn_w.shape[3]
+     WDT = up_w.dtype           # expert weight words: uint32 = MXFP8 x4, uint16 = MXFP4 x4 (mx_common.w_x4)
+-    WX4 = w_x4(WDT)
++    DQ = use_dequant()         # trn2: no MX matmul, dequantise the MXFP4 words and run bf16 matmuls (kernels/experts_dq.py)
++    if DQ:
++        assert WDT == nl.uint16, f"the trn2 expert path reads the MXFP4 pack (uint16 words), got {WDT}"
++        lut_sb = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)
++        oh_sb = nl.ndarray((dq.GROUP_ROWS, P), dtype=bf16, buffer=nl.sbuf)
++        dq.build_tables(lut_sb, oh_sb)
++        WX4 = None
++    else:
++        WX4 = w_x4(WDT)
+     assert dn_w.dtype == WDT, (up_w.dtype, dn_w.dtype)
+     Bp = e_out.shape[0]
+     nr = 8
+@@ -164,7 +173,10 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
+     # ---- 1. x quantized once ----
+     xb = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)[:B]
+     _ddma(dst=xb, src=x_blk[0:B])
+-    xq, xs = quant_rows_kmajor([xb], H)
++    if DQ:
++        xT = dq.transpose_slots(xb, H)
++    else:
++        xq, xs = quant_rows_kmajor([xb], H)
+ 
+     # ---- 2. route weights of the device's experts, touched list ----
+     ms = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)[:B]
+@@ -247,6 +259,8 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
+     # fetch of a slot is one DMA of 8 runs per partition (separate hq / hs buffers doubled the small DMA packets,
+     # which took ~30% of the DMA engines' time in the down loop, hardware)
+     B5 = (B * 5 + 3) // 4 * 4     # padded to whole x4 words (the fp8x4 views of later slices)
++    if DQ:
++        B5 = 8 * B                # trn2: the h slot is bf16 [P, 4, B] (4 slots of B rows, 2 bytes each)
+     hsend = nl.ndarray((NS_, P, B5), dtype=u8, buffer=nl.private_hbm, name=n("hsend"))
+     HK = nt_h // 2
+ 
+@@ -303,6 +317,38 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
+         nisa.memset(st, 0)      # MX scales use 16 of the 128 partitions (load_mx_scale's layout); the rest stay 0
+         return nl.ndarray((P, nt_h, Isl), dtype=WDT, buffer=nl.sbuf), st
+ 
++    if DQ:
++        def up_fetch(ei, ctr, bufs):
++            wt, st = bufs
++            _load_dyn(wt, up_w, [[nt_h * Isl, P], [Isl, nt_h], [1, Isl]], 0, ei, 0)
++            _load_dyn(st, up_s, [[nt_h * Isl, 16], [Isl, nt_h], [1, Isl]], 0, ei, 1)
++
++        def up_mm(bufs):
++            wt, st = bufs
++            return dq.up_gemm(xT, wt, st, lut_sb, oh_sb, nt_h, B, Isl)
++
++        def _up_act(ps):
++            return dq.h_slots(ps, B, Isl)
++
++        def up_ep(ps, ctr):
++            hc = _up_act(ps)
++            nisa.dma_copy(dst=hsend.ap(pattern=[[B5, P], [1, B5]], offset=0, scalar_offset=ctr, indirect_dim=0),
++                          src=hc.view(u8))
++
++        def up_fetch_s(e, bufs):
++            wt, st = bufs
++            for h_ in range(2):
++                nisa.dma_copy(dst=wt[:, h_ * HK:(h_ + 1) * HK, :], src=up_w[e, :, h_ * HK:(h_ + 1) * HK, :])
++            nisa.dma_copy(dst=st, src=up_s[e])
++
++        def up_ep_s(ps, e):
++            hc = _up_act(ps)
++            nisa.dma_copy(dst=hsend[e], src=hc.view(u8))
++
++        def up_bufs():
++            return (nl.ndarray((P, nt_h, Isl), dtype=WDT, buffer=nl.sbuf),
++                    nl.ndarray((16, nt_h, Isl), dtype=u8, buffer=nl.sbuf))
++
+     static = B >= STATIC_MIN_B
+     if static:
+         # expert groups (STATIC_SPLIT: 6 + 5 + 5, the fastest of 8+8 / 10+6 / 11+5 / 6+5+5 / 4x4 at R = 18), each with its own h all-gather: a group's gather runs under the
+@@ -407,6 +453,32 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
+         return (nl.ndarray((P, nt_i, B5), dtype=u8, buffer=nl.sbuf), nl.ndarray((P, nt_i, Hs), dtype=WDT,
+                 buffer=nl.sbuf), sd)
+ 
++    if DQ:
++        def dn_fetch(ei, ctr, bufs):
++            hb, wd, sd = bufs
++            _ddma(dst=hb, src=hv.ap(pattern=[[B5, P], [NS_ * P * B5, nt_i], [1, B5]], offset=0, scalar_offset=ctr,
++                                    indirect_dim=0), oob_mode=nisa.oob_mode.skip)
++            _load_dyn(wd, dn_w, [[nt_i * Hs, P], [Hs, nt_i], [1, Hs]], 0, ei, 0)
++            _load_dyn(sd, dn_s, [[nt_i * Hs, 16], [Hs, nt_i], [1, Hs]], 0, ei, 1)
++
++        def dn_mm(bufs):
++            hb, wd, sd = bufs
++            return dq.down_gemm(hb.view(bf16), wd, sd, lut_sb, oh_sb, nt_i, B, Hs)
++
++        def dn_fetch_s(e, bufs):
++            hb, wd, sd = bufs
++            gi_, k_ = gof[e]
++            hvh, gn = hvs[gi_]
++            nisa.dma_copy(dst=hb, src=hvh.ap(pattern=[[B5, P], [gn * P * B5, nt_i], [1, B5]], offset=k_ * P * B5))
++            for c in range(NC):
++                nisa.dma_copy(dst=wd[:, :, c * 512:(c + 1) * 512], src=dn_w[e, :, :, c * 512:(c + 1) * 512])
++            nisa.dma_copy(dst=sd, src=dn_s[e])
++
++        def dn_bufs():
++            return (nl.ndarray((P, nt_i, B5), dtype=u8, buffer=nl.sbuf),
++                    nl.ndarray((P, nt_i, Hs), dtype=WDT, buffer=nl.sbuf),
++                    nl.ndarray((16, nt_i, Hs), dtype=u8, buffer=nl.sbuf))
++
+     if static:
+         _static_slots(list(range(E_L)), dn_bufs, dn_fetch_s, dn_mm, dn_ep_s)
+     else:
+diff --git a/sglang_neuron/models/ergo/kernels/attn_block.py b/sglang_neuron/models/ergo/kernels/attn_block.py
+index 61187da..cd28d2d 100644
+--- a/sglang_neuron/models/ergo/kernels/attn_block.py
++++ b/sglang_neuron/models/ergo/kernels/attn_block.py
+@@ -39,6 +39,7 @@ import os as _os
+ import sglang_neuron.models.qwen35.kernels.giga.core.attention.attention_cte as _acte
+ from sglang_neuron.models.qwen35.kernels.giga.core.attention.attention_cte import _attention_cte
+ 
++from .mx_common import has_vector_exp
+ from .page_attn import kstat_finish, kstat_page, kstat_setup
+ 
+ # attention_cte's compiler-placed arithmetic on fixed engines: the same call then gives the same bits in every Ergo
+@@ -382,9 +383,10 @@ LOOP_FOLD = _os.environ.get("ERGO_LOOP_FOLD", "1") == "1"
+ # probability transposes, 1.33 -> 0.96 ms a page on one core; changes bytes
+ # (the probabilities are exp(s - c) rounded instead of exp(s - row max) rounded). ERGO_LOOP_KSTAT=0 at compile time:
+ # the attention_cte page calls.
+-LOOP_KSTAT = _os.environ.get("ERGO_LOOP_KSTAT", "1") == "1"
++# trn2 (24 MiB SBUF): off by default, its [V | 1] / K^T page tiles and the accumulator did not fit (NCC_EGCA111)
++LOOP_KSTAT = _os.environ.get("ERGO_LOOP_KSTAT", "0" if not has_vector_exp() else "1") == "1"
+ KS_DEPTH = int(_os.environ.get("ERGO_KS_DEPTH", "2"))      # QK tiles issued ahead of their P.V
+-KS_VEXP = _os.environ.get("ERGO_KS_VEXP", "1") == "1"      # every other key tile's exp on the Vector Engine
++KS_VEXP = _os.environ.get("ERGO_KS_VEXP", "1") == "1" and has_vector_exp()      # every other key tile's exp on the Vector Engine
+ CMAX_MARGIN = 70.0   # c >= (Cauchy-Schwarz bound of the row's scores) - CMAX_MARGIN: exp(s - c) <= e^70, sums stay finite
+ 
+ 
+diff --git a/sglang_neuron/models/ergo/kernels/experts_dq.py b/sglang_neuron/models/ergo/kernels/experts_dq.py
+new file mode 100644
+index 0000000..38ba012
+--- /dev/null
++++ b/sglang_neuron/models/ergo/kernels/experts_dq.py
+@@ -0,0 +1,219 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MXFP4 expert weights on a NeuronCore-v3 (trn2): dequantize to bf16 and use the ordinary matmul.
++
++trn2 has no ``nc_matmul_mx`` / ``quantize_mx`` (NeuronCore-v4 only), so the routed experts' MXFP4 words are decoded on
++the Vector / GpSimd engines and fed to ``nc_matmul`` as bf16. The pack is the one ``kernels/mx_common.py`` describes:
++
++- a uint16 word [p, n] of contraction tile t holds four E2M1 codes, code j (nibble j, low nibble first) being the weight
++  of contraction index ``t * 512 + 4 p + j``;
++- one E8M0 scale byte covers 32 consecutive contraction indices = 8 partitions x 4 slots, so tile t of the scale array
++  is [16, N]: row s scales partitions 8 s .. 8 s + 7 (all four slots).
++
++So slot j of a tile is an ordinary [128, N] matmul operand over the partitions, with the activation operand
++``x[:, t * 512 + j : (t + 1) * 512 : 4]`` transposed onto the partitions (what ``quant_rows_kmajor`` already builds,
++minus the quantisation). ``dequant_tile`` produces the four [128, N] bf16 operands of one tile.
++
++This file holds the numpy reference (CPU, always importable) and the NKI building block (needs ``nki``).
++"""
++from __future__ import annotations
++
++import numpy as np
++
++P = 128
++Q = 4
++TILE = P * Q
++GROUP_ROWS = 16                      # scale rows of a tile: 128 partitions / 8
++E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++
++def lut_e2m1() -> np.ndarray:
++    """float32 [128, 16]: code -> value of E2M1 (sign in bit 3), replicated on every partition (the gather's table)."""
++    row = np.array(list(E2M1_VALUES) + [-v for v in E2M1_VALUES], dtype=np.float32)
++    return np.tile(row, (P, 1))
++
++
++def lut_e8m0() -> np.ndarray:
++    """float32 [16, 256]: scale byte -> 2**(byte - 127); the reserved byte 255 (NaN in the format) maps to 0."""
++    vals = np.ldexp(1.0, np.arange(256) - 127).astype(np.float32)
++    vals[255] = 0.0
++    return np.tile(vals, (GROUP_ROWS, 1))
++
++
++def onehot_groups() -> np.ndarray:
++    """float32 [16, 128]: row s has ones on partitions 8 s .. 8 s + 7 (the PE broadcast of a scale row to its group)."""
++    oh = np.zeros((GROUP_ROWS, P), dtype=np.float32)
++    for s in range(GROUP_ROWS):
++        oh[s, 8 * s:8 * s + 8] = 1.0
++    return oh
++
++
++def dequant_tile_reference(words: np.ndarray, scales: np.ndarray) -> np.ndarray:
++    """words uint16 [128, N], scales uint8 [16, N] -> float32 [4, 128, N]; slot j holds the weights of contraction
++    index 4 p + j (within the tile)."""
++    assert words.shape[0] == P and scales.shape == (GROUP_ROWS, words.shape[1]), (words.shape, scales.shape)
++    codes = lut_e2m1()[0]
++    scale = lut_e8m0()[0][scales.astype(np.int64)]                 # [16, N]
++    scale = np.repeat(scale, P // GROUP_ROWS, axis=0)              # [128, N]
++    out = np.empty((Q, P, words.shape[1]), dtype=np.float32)
++    for j in range(Q):
++        nib = (words.astype(np.int64) >> (4 * j)) & 0xF
++        out[j] = codes[nib] * scale
++    return out
++
++
++def dequant_matrix_reference(words: np.ndarray, scales: np.ndarray) -> np.ndarray:
++    """words uint16 [128, T, N], scales uint8 [16, T, N] -> float32 [T * 512, N]: the dense weight matrix, row
++    t * 512 + 4 p + j (the layout the MX matmul contracts)."""
++    T, N = words.shape[1], words.shape[2]
++    w = np.empty((T * TILE, N), dtype=np.float32)
++    for t in range(T):
++        tile = dequant_tile_reference(words[:, t, :], scales[:, t, :])        # [4, 128, N]
++        w[t * TILE:(t + 1) * TILE] = tile.transpose(1, 0, 2).reshape(TILE, N)  # row 4 p + j
++    return w
++
++
++def matmul_reference(x: np.ndarray, words: np.ndarray, scales: np.ndarray) -> np.ndarray:
++    """x [B, T * 512] @ the dequantised weights -> float32 [B, N] (what the trn2 kernel must reproduce, up to bf16)."""
++    return x.astype(np.float32) @ dequant_matrix_reference(words, scales)
++
++
++try:
++    import nki.isa as nisa
++    import nki.language as nl
++except ImportError:          # a CPU test host without nki still imports the reference above
++    nisa = nl = None
++
++if nl is not None:
++    f32, bf16, u8, u16, u32 = nl.float32, nl.bfloat16, nl.uint8, nl.uint16, nl.uint32
++
++    def build_tables(lut_sb, oh_sb):
++        """Build the constant tables in SBUF (no kernel inputs): lut_sb float32 [128, 16] (``lut_e2m1()``) and the group
++        one-hot oh_sb bfloat16: [16, 128] (``onehot_groups()``) for scales stored as 16 dense rows (the decode path), or
++        [128, 128] for the nc_matmul_mx scale layout (scale group s on partition 32 (s // 4) + s % 4: the prefill's
++        weight scale tiles; only those 16 partitions of a scale tile hold scales)."""
++        vals = list(E2M1_VALUES) + [-v for v in E2M1_VALUES]
++        for c, v in enumerate(vals):
++            nisa.memset(lut_sb[:, c:c + 1], v)
++        if oh_sb.shape[0] == P:
++            for q in range(4):
++                lo = 32 * q
++                d = nl.ndarray((4, P), dtype=nl.int32, buffer=nl.sbuf)
++                nisa.iota(d, pattern=[[1, P]], offset=-8 * 4 * q, channel_multiplier=-8)     # column - 8 s
++                df = nl.ndarray((4, P), dtype=f32, buffer=nl.sbuf)
++                nisa.tensor_copy(dst=df, src=d)
++                ge = nl.ndarray((4, P), dtype=f32, buffer=nl.sbuf)
++                le = nl.ndarray((4, P), dtype=f32, buffer=nl.sbuf)
++                nisa.tensor_scalar(dst=ge, data=df, op0=nl.greater_equal, operand0=0.0)
++                nisa.tensor_scalar(dst=le, data=df, op0=nl.less_equal, operand0=7.0)
++                nisa.memset(oh_sb[lo:lo + 4, :], 0.0)
++                nisa.tensor_tensor(dst=oh_sb[lo:lo + 4, :], data1=ge, data2=le, op=nl.multiply)
++            return
++        d = nl.ndarray((GROUP_ROWS, P), dtype=nl.int32, buffer=nl.sbuf)
++        nisa.iota(d, pattern=[[1, P]], offset=0, channel_multiplier=-8)             # column - 8 row
++        df = nl.ndarray((GROUP_ROWS, P), dtype=f32, buffer=nl.sbuf)
++        nisa.tensor_copy(dst=df, src=d)
++        ge = nl.ndarray((GROUP_ROWS, P), dtype=f32, buffer=nl.sbuf)
++        le = nl.ndarray((GROUP_ROWS, P), dtype=f32, buffer=nl.sbuf)
++        nisa.tensor_scalar(dst=ge, data=df, op0=nl.greater_equal, operand0=0.0)
++        nisa.tensor_scalar(dst=le, data=df, op0=nl.less_equal, operand0=7.0)
++        nisa.tensor_tensor(dst=oh_sb, data1=ge, data2=le, op=nl.multiply)
++
++    def expand_scale(sc_out, sc_u8, oh_sb):
++        """sc_u8 SBUF uint8 [16, N] (N <= 512; or [128, N] in the nc_matmul_mx layout with a [128, 128] oh_sb) ->
++        sc_out SBUF float32 [128, N]: 2**(byte - 127) on every partition of the byte's group. The E8M0 value is the
++        bf16 whose bits are byte << 7 (exact for byte >= 1), the group broadcast a one-hot PE matmul (exact: one
++        nonzero term of a power of two). In the mx layout only the four-partition scale groups are read (the other
++        partitions of the tile are never contracted)."""
++        n = sc_u8.shape[1]
++        rows = sc_u8.shape[0]
++        bits = nl.ndarray((rows, n), dtype=u16, buffer=nl.sbuf)
++        ps = nl.ndarray((P, n), dtype=f32, buffer=nl.psum)
++        nisa.tensor_scalar(dst=bits, data=sc_u8, op0=nl.multiply, operand0=128, engine=nisa.vector_engine)
++        if rows == P:
++            for q in range(4):
++                lo = 32 * q
++                nisa.nc_matmul(dst=ps, stationary=oh_sb[lo:lo + 4, :], moving=bits[lo:lo + 4, :].view(bf16),
++                               accumulate=(q > 0))
++        else:
++            nisa.nc_matmul(dst=ps, stationary=oh_sb, moving=bits.view(bf16), accumulate=False)
++        nisa.tensor_copy(dst=sc_out, src=ps)
++
++    def dequant_tile(dst, words_u16, sc_f32, lut_sb):
++        """One contraction tile of an expert's weights: words_u16 SBUF uint16 [128, N], sc_f32 SBUF float32 [128, N]
++        (``expand_scale``) -> dst SBUF bfloat16 [128, 4, N]; dst[:, j, :] is the matmul operand of slot j (contraction
++        index 4 p + j of the tile)."""
++        n = words_u16.shape[1]
++        wi = nl.ndarray((P, n), dtype=u32, buffer=nl.sbuf)
++        nib = nl.ndarray((P, n), dtype=u32, buffer=nl.sbuf)
++        val = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
++        wf = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
++        nisa.tensor_copy(dst=wi, src=words_u16, engine=nisa.vector_engine)
++        for j in range(Q):
++            if j == 0:
++                nisa.tensor_scalar(dst=nib, data=wi, op0=nl.bitwise_and, operand0=0xF, engine=nisa.vector_engine)
++            else:
++                nisa.tensor_scalar(dst=nib, data=wi, op0=nl.right_shift, operand0=4 * j, op1=nl.bitwise_and,
++                                   operand1=0xF, engine=nisa.vector_engine)
++            nisa.nc_n_gather(dst=val, data=lut_sb, indices=nib)
++            nisa.tensor_tensor(dst=wf, data1=val, data2=sc_f32, op=nl.multiply)
++            nisa.tensor_copy(dst=dst[:, j, :], src=wf)
++
++    def dequant_block(words_u16, sc_u8, lut_sb, oh_sb):
++        """words_u16 SBUF [128, N], sc_u8 SBUF [16, N] (N <= 512) -> bfloat16 [128, 4, N] matmul operands."""
++        n = words_u16.shape[1]
++        sc = nl.ndarray((P, n), dtype=f32, buffer=nl.sbuf)
++        expand_scale(sc, sc_u8, oh_sb)
++        d = nl.ndarray((P, Q, n), dtype=bf16, buffer=nl.sbuf)
++        dequant_tile(d, words_u16, sc, lut_sb)
++        return d
++
++    def transpose_slots(xb, K):
++        """Token rows xb SBUF bf16 [B, K] -> xT SBUF bf16 [128, K / 512, 4, B]: xT[p, t, j, b] = xb[b, 512 t + 4 p + j],
++        the activation operand of slot j of tile t (what quant_rows_kmajor builds before quantising)."""
++        nt = K // TILE
++        B = xb.shape[0]
++        xT = nl.ndarray((P, nt, Q, B), dtype=bf16, buffer=nl.sbuf)
++        for t in range(nt):
++            tp = nl.ndarray((P, Q, B), dtype=bf16, buffer=nl.psum)
++            for j in range(Q):
++                nisa.nc_transpose(dst=tp[:, j, :], data=xb[:, t * TILE + j:(t + 1) * TILE:Q])
++            nisa.tensor_copy(dst=xT[:, t], src=tp)
++        return xT
++
++    def up_gemm(xT, wt, st, lut_sb, oh_sb, nt, B, isl):
++        """The up projection of one expert for B rows: PSUM [B, isl] f32 = x @ W_up. xT from ``transpose_slots``, wt SBUF
++        uint16 [128, nt, isl] words, st SBUF uint8 [16, nt, isl] scales."""
++        ps = nl.ndarray((P, isl), dtype=f32, buffer=nl.psum)[:B]
++        for k in range(nt):
++            d = dequant_block(wt[:, k, :], st[:, k, :], lut_sb, oh_sb)
++            for j in range(Q):
++                nisa.nc_matmul(dst=ps, stationary=xT[:, k, j, :], moving=d[:, j, :], accumulate=(k + j > 0))
++        return ps
++
++    def h_slots(ps, B, isl):
++        """relu^2 of an up GEMM (bf16 steps), then the bf16 h slot hc SBUF [128, 4 B]: hc[p, j B + b] = h[b, 4 p + j]
++        (isl = 512: the slot of one rank's I-slice, the down projection's contraction tile)."""
++        r = nl.ndarray((P, isl), dtype=bf16, buffer=nl.sbuf)[:B]
++        nisa.activation(dst=r, op=nl.relu, data=ps)
++        hb = nl.ndarray((P, isl), dtype=bf16, buffer=nl.sbuf)[:B]
++        nisa.tensor_tensor(dst=hb, data1=r, data2=r, op=nl.multiply)
++        tp = nl.ndarray((P, Q, B), dtype=bf16, buffer=nl.psum)
++        for j in range(Q):
++            nisa.nc_transpose(dst=tp[:, j, :], data=hb[:, j:isl:Q])
++        hc = nl.ndarray((P, Q * B), dtype=bf16, buffer=nl.sbuf)
++        nisa.tensor_copy(dst=hc, src=tp.reshape((P, Q * B)))
++        return hc
++
++    def down_gemm(hbf, wd, sd, lut_sb, oh_sb, nt, B, hs):
++        """The down projection: a list of PSUM [B, 512] f32 tiles (columns c 512 ..) = h @ W_down. hbf SBUF/view bf16
++        [128, nt, 4 B] (tile s = rank s's slot), wd uint16 [128, nt, hs], sd uint8 [16, nt, hs]."""
++        pss = []
++        for c in range(hs // 512):
++            ps = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)[:B]
++            for t in range(nt):
++                d = dequant_block(wd[:, t, c * 512:(c + 1) * 512], sd[:, t, c * 512:(c + 1) * 512], lut_sb, oh_sb)
++                for j in range(Q):
++                    nisa.nc_matmul(dst=ps, stationary=hbf[:, t, j * B:(j + 1) * B], moving=d[:, j, :],
++                                   accumulate=(t + j > 0))
++            pss.append(ps)
++        return pss
+diff --git a/sglang_neuron/models/ergo/kernels/layer.py b/sglang_neuron/models/ergo/kernels/layer.py
+index cf2f59e..6540f79 100644
+--- a/sglang_neuron/models/ergo/kernels/layer.py
++++ b/sglang_neuron/models/ergo/kernels/layer.py
+@@ -48,6 +48,12 @@ from .shared_tp import shared_partial_body
+ 
+ P = 128
+ COMBINE_BF16 = True    # MoE combine partials sent as bf16 (summed in fp32)
++# trn2 (NeuronCore-v3): the runtime has no mesh algorithm for a head-group (cross-device) all_to_all past 16 MiB
++# ("not a supported operation for mesh (op_type 7)"; 16 MiB runs, 32 MiB does not, hardware probe). Such an exchange
++# runs as column chunks of at most A2A_MAX bytes a rank, each staged contiguous: the same bytes to the same ranks.
++# ERGO_A2A_MAX_MB overrides (0: never split); trn3 does not split.
++from .mx_common import has_vector_exp as _has_vexp
++A2A_MAX = int(float(_os.environ.get("ERGO_A2A_MAX_MB", "0" if _has_vexp() else "16")) * (1 << 20))
+ # local layers of the chunk program: the halo exchange (the tail K / V over the head group) is issued from inside the
+ # projections, right after the last token block's K / V (attn_proj_body after_tail), so it overlaps the remaining
+ # projections instead of following them (the attention waited ~0.16-0.18 ms for it on a 16K chunk). Same values
+@@ -147,6 +153,30 @@ def _u8(t):
+     return t.view(nl.uint8).reshape((R, W * sz))
+ 
+ 
++def _a2a(src, dst, grp, name):
++    """ncc.all_to_all of src -> dst ([R, W] HBM, any dtype, collective_dim 0) as uint8 bytes; past A2A_MAX bytes a
++    rank, as column chunks staged contiguous (src chunk -> name_s<k>, all_to_all -> name_d<k>, -> dst columns)."""
++    s8, d8 = _u8(src), _u8(dst)
++    R, Wb = s8.shape
++    if not A2A_MAX or R * Wb <= A2A_MAX:
++        ncc.all_to_all(srcs=[s8], dsts=[d8], replica_group=grp, collective_dim=0)
++        return
++    k = 2
++    while R * (Wb // k) > A2A_MAX or Wb % k:
++        k += 1
++    wc = Wb // k
++    for c in range(k):
++        cs = nl.ndarray((R, wc), dtype=nl.uint8, buffer=nl.private_hbm, name=f"{name}_s{c}")
++        cd = nl.ndarray((R, wc), dtype=nl.uint8, buffer=nl.private_hbm, name=f"{name}_d{c}")
++        for r0 in range(0, R, P):
++            m = min(P, R - r0)
++            nisa.dma_copy(dst=cs[r0:r0 + m], src=s8[r0:r0 + m, c * wc:(c + 1) * wc])
++        ncc.all_to_all(srcs=[cs], dsts=[cd], replica_group=grp, collective_dim=0)
++        for r0 in range(0, R, P):
++            m = min(P, R - r0)
++            nisa.dma_copy(dst=d8[r0:r0 + m, c * wc:(c + 1) * wc], src=cd[r0:r0 + m])
++
++
+ def _copy_hbm(dst, src, n, W, dtype):
+     for r0 in range(0, n, P):
+         m = min(P, n - r0)
+@@ -1529,7 +1559,7 @@ def layer_body(h, W, G, is_global, is_moe, C, eps, tag):
+             else:
+                 e_src = e_full[0:T]
+             e_rcv = nl.ndarray((T, Hs), dtype=cdt, buffer=nl.private_hbm, name=n("ercv"))
+-            ncc.all_to_all(srcs=[_u8(e_src)], dsts=[_u8(e_rcv)], replica_group=G["head"], collective_dim=0)
++            _a2a(e_src, e_rcv, G["head"], n("ercv"))
+             cc_keep.after(n("ercv"))
+             eb = nl.ndarray((Tb, Hs), dtype=f32, buffer=nl.private_hbm, name=n("eb"))
+             cmb_dma = COMBINE_DMA and nd <= 16 and not (_MOE_SMALL and T <= _MOE_SMALL_T)
+diff --git a/sglang_neuron/models/ergo/kernels/moe_device.py b/sglang_neuron/models/ergo/kernels/moe_device.py
+index 84320dc..c645a5e 100644
+--- a/sglang_neuron/models/ergo/kernels/moe_device.py
++++ b/sglang_neuron/models/ergo/kernels/moe_device.py
+@@ -30,7 +30,8 @@ import nki.isa as nisa
+ import nki.language as nl
+ 
+ from .moe_lists import NMETA, P, TOPK, _count_reg, _dma_indirect, _gather, _zero_hbm, route_lists
+-from .mx_common import XQ_DMA, Q, TILE, load_mx_scale, quant_rows_kmajor, quant_rows_kmajor_t, w_x4
++from . import experts_dq as dq
++from .mx_common import XQ_DMA, Q, TILE, load_mx_scale, quant_rows_kmajor, quant_rows_kmajor_t, use_dequant, w_x4
+ 
+ import os as _os
+ 
+@@ -123,7 +124,9 @@ _WSTATIC = int(_os.environ.get("ERGO_MOE_WSTATIC", "1"))
+ _WENGS = [getattr(nisa.engine, e) for e in _os.environ.get("ERGO_MOE_WENGS", "").split(",") if e]
+ # Small path, finalize (FIN_PIPE): the next iteration's blocks are prepared (list rows, meta, o, sum of squares, norm,
+ # route weight) while this iteration's chained scatter-adds run
+-FIN_PIPE = _os.environ.get("ERGO_MOE_FIN_PIPE", "1") == "1"
++# trn2 (dequant path): off by default, the pipelined finalize's scatter chain failed to compile there (NCC_IXDR001,
++# small path; the MX path compiles on trn3)
++FIN_PIPE = _os.environ.get("ERGO_MOE_FIN_PIPE", "0" if use_dequant() else "1") == "1"
+ # Small path, down overflow items two an iteration with double-buffered weights (the next item's 4.5 MB streams while
+ # this one computes; one item an iteration waited for its own load)
+ DN_PAIR = _os.environ.get("ERGO_MOE_DN_PAIR", "1") == "1"
+@@ -169,7 +172,7 @@ WR_UP = _os.environ.get("ERGO_MOE_WR_UP", "1") == "1"
+ # all_gather sends those rows instead of bf16 x, and an up block gathers 128 of them and rebuilds the K-major operand
+ # and its scales with 20 fp32 PE transposes (xq_rows_unpack) instead of 68 bf16 transposes + 16 quantizations.
+ # 16K chunk ~748 -> ~704 ms (MXFP4), ~752 -> 709 ms (MXFP8), bit-identical, no NaN over 11 repeats (hardware)
+-XQ_SRC = _os.environ.get("ERGO_MOE_XQ_SRC", "1") == "1"
++XQ_SRC = _os.environ.get("ERGO_MOE_XQ_SRC", "1") == "1" and not use_dequant()   # trn2: bf16 rows (no quantize_mx)
+ # the same for the small path (T <= SMALL_T: the resume spans and the small program): its up gathers the quantized
+ # rows and unpacks them (xq_rows_unpack) instead of quantizing the gathered bf16 rows. Needs the cc_keep alias guard:
+ # without it the changed allocation put collective destinations over live buffers (resume span NaN every run). With it
+@@ -702,7 +705,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+     WDT = up_w.dtype
+     if dn_w.dtype != WDT:
+         raise ValueError(f"up_w {up_w.dtype} and dn_w {dn_w.dtype} must share one MX format")
+-    WX4 = w_x4(WDT)
++    DQ = use_dequant()      # trn2 (no MX matmul): weights dequantised per block, bf16 h slots (kernels/experts_dq.py)
++    if DQ:
++        assert WDT == nl.uint16 and not xq_in and not XQ_DMA, "trn2 dequant path: MXFP4 words, bf16 rows"
++        WX4 = None
++        assert not (UP_PF or DN_PF), "trn2 dequant path: ERGO_MOE_UP_PF / DN_PF prefetch variants are not ported"
++    else:
++        WX4 = w_x4(WDT)
++    HBY = 8 * P if DQ else 4 * P         # bytes of one h slot row: bf16 [4 slots, 128 tokens] or fp8x4 words
+     CAPL = ((T + P) + P - 1) // P * P
+     LPAD = UNROLL * P    # list reads of the last expert's surplus blocks
+     f32, bf16 = nl.float32, nl.bfloat16
+@@ -726,10 +736,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+     CX = NBX * P
+     # h moves as raw bytes: an all_gather of 4-byte words is NOT byte-exact on trn3 (uint32 random bits: ~25% of
+     # bytes changed, float32: NaN payloads changed; uint8 exact -- test/integration/ergo_ag_exact.py)
+-    h_buf = nl.ndarray((NBX, P, P * 4), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h")
++    h_buf = nl.ndarray((NBX, P, HBY), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h")
+     hs_buf = nl.ndarray((NBX, P, P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_hs")
+     wr_pm = WR_UP and SS_PM and LIST_T and not small and not UP_PF and not FIN_PF
+     wr_buf = nl.ndarray((P, NBX), dtype=f32, buffer=nl.private_hbm, name=tag + "_wr") if wr_pm else None
++    if DQ:
++        lut_sb = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)
++        oh_sb = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
++        dq.build_tables(lut_sb, oh_sb)
+ 
+     def lread(lcol_i, n):
+         """[128, n] fp32: the lists' 128-entry blocks lcol .. lcol + n - 1 (L2T columns), one DMA."""
+@@ -785,9 +799,17 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+         _gather(xb, xg, tg_i, P, W=H)
+         return xb
+ 
++    def up_math_dq(xb, wup, sup):
++        # trn2: the same GEMM on dequantised bf16 weights; h leaves as bf16 slots hc [128, 4 tokens-slot] (h_slots)
++        xT = dq.transpose_slots(xb, H)
++        ps = dq.up_gemm(xT, wup, sup, lut_sb, oh_sb, nt_h, P, Isl)
++        return dq.h_slots(ps, P, Isl), None
++
+     def up_math(xb, wup, sup):
+         # tokens stationary: x (16 contraction tiles) stays, the slice's 512 weight columns stream through one
+         # PSUM bank -> token-major h, quantized K-major for the down projection
++        if DQ:
++            return up_math_dq(xb, wup, sup)
+         if xq_in:
+             xq, xs = xq_rows_unpack(xb, H)
+             xqv = lambda t: xq[:, t, :].view(nl.float8_e4m3fn_x4)
+@@ -805,10 +827,11 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+         return quant_rows_kmajor([hb_], Isl)                  # [128, 1, UB] x4 + scales
+ 
+     def up_store(cb, hq, hs):
+-        hq8 = hq.view(nl.uint8).reshape((P, 4 * P))
+-        _ddma(dst=h_buf.ap(pattern=[[4 * P, P], [1, 4 * P]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
+-        _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
+-              src=hs.reshape((P, P)))
++        hq8 = hq.view(nl.uint8).reshape((P, HBY))
++        _ddma(dst=h_buf.ap(pattern=[[HBY, P], [1, HBY]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
++        if hs is not None:
++            _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
++                  src=hs.reshape((P, P)))
+ 
+     def w_dyn(dst, src4, e_i, rows):
+         """dst [128, a, b] <- src4[e] ([E, rows, a, b] HBM) at the run-time expert e_i (MX scale rows: rows 16)."""
+@@ -1028,6 +1051,8 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+             def up_compute(b, xb, wup=wup, sup=sup, col_i=col_i):
+                 # tokens stationary: x (16 contraction tiles) stays, the slice's 512 weight columns stream through one
+                 # PSUM bank -> token-major h, quantized K-major for the down projection
++                if DQ:
++                    return up_math_dq(xb, wup, sup)
+                 if xq_in:
+                     xq, xs = xq_rows_unpack(xb, H)
+                     xqv = lambda t: xq[:, t, :].view(nl.float8_e4m3fn_x4)
+@@ -1046,11 +1071,12 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+                 return hq, hs
+ 
+             def up_write(b, hq, hs, col_i=col_i):
+-                hq8 = hq.view(nl.uint8).reshape((P, 4 * P))
++                hq8 = hq.view(nl.uint8).reshape((P, HBY))
+                 cb = _plus(col_i, b)
+-                _ddma(dst=h_buf.ap(pattern=[[4 * P, P], [1, 4 * P]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
+-                _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
+-                      src=hs.reshape((P, P)))
++                _ddma(dst=h_buf.ap(pattern=[[HBY, P], [1, HBY]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
++                if hs is not None:
++                    _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
++                          src=hs.reshape((P, P)))
+ 
+             def wr_store(wrI, n, col_i=col_i):
+                 _ddma(dst=wr_buf.ap(pattern=[[NBX, P], [1, n]], offset=0, scalar_offset=col_i, indirect_dim=1),
+@@ -1124,9 +1150,9 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+         # path write h_buf / hs_buf at run-time offsets inside nl.fori_loop, the same hazard: gathered directly, a
+         # 16384 chunk got stale words in a few routes' h on some executions (wrong / NaN routed rows, every row NaN
+         # after the next global layer; hardware, ERGO_MOE_STAGE_ALL=0 restores the direct gathers)
+-        h_src = _staged(h_buf.reshape((NBX * P, 4 * P)), nl.uint8, tag + "_hst").reshape((NBX, P, 4 * P))
++        h_src = _staged(h_buf.reshape((NBX * P, HBY)), nl.uint8, tag + "_hst").reshape((NBX, P, HBY))
+         hs_src = _staged(hs_buf.reshape((NBX * P, P)), nl.uint8, tag + "_hsst").reshape((NBX, P, P))
+-    h_all = nl.ndarray((ndev_ranks * NBX, P, 4 * P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h_all")
++    h_all = nl.ndarray((ndev_ranks * NBX, P, HBY), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h_all")
+     hs_all = nl.ndarray((ndev_ranks * NBX, P, P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_hs_all")
+     if STAGE_DEP and (small or STAGE_ALL):
+         _fence(tag + "_sfence")         # the staged copies above are complete
+@@ -1173,24 +1199,39 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+         ftab = _fin_table(tb, gid_bc, E_L, NBO, CAPL, HB, NSSH, NSS, tag + "_ftab")
+ 
+     def dn_load(cb):
+-        hb = nl.ndarray((P, nt_i, 4 * P), dtype=nl.uint8, buffer=nl.sbuf)
+-        hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
+-        _ddma(dst=hb, src=h_all.ap(pattern=[[4 * P, P], [NBX * P * 4 * P, nt_i], [1, 4 * P]], offset=0,
++        hb = nl.ndarray((P, nt_i, HBY), dtype=nl.uint8, buffer=nl.sbuf)
++        _ddma(dst=hb, src=h_all.ap(pattern=[[HBY, P], [NBX * P * HBY, nt_i], [1, HBY]], offset=0,
+                                    scalar_offset=cb, indirect_dim=0))
++        if DQ:
++            return hb, None
++        hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
+         _ddma(dst=hsb, src=hs_all.ap(pattern=[[P, P], [NBX * P * P, nt_i], [1, P]], offset=0, scalar_offset=cb,
+                                      indirect_dim=0))
+         return hb, hsb
+ 
++    def dn_mm_dq(ps, hb, wdn, sdn, c):
++        """trn2: down GEMM of one 128-route block, output columns c 512 .. (hb u8 [128, nt_i, HBY]: rank s's bf16 h
++        slot [4, 128 tokens] in tile s), the weights dequantised tile by tile."""
++        hbf = hb.view(bf16).reshape((P, nt_i, 4 * P))
++        for s_ in range(nt_i):
++            d = dq.dequant_block(wdn[:, s_, c * 512: (c + 1) * 512], sdn[:, s_, c * 512: (c + 1) * 512], lut_sb, oh_sb)
++            for j in range(Q):
++                nisa.nc_matmul(dst=ps, stationary=hbf[:, s_, j * P:(j + 1) * P], moving=d[:, j, :],
++                               accumulate=(s_ + j > 0))
++
+     def dn_math(cb, hb, hsb, wdn, sdn, ssp):
+         """One slot block's down: o (bf16) -> o_buf block cb; its partial sum of squares -> ssp (SBUF [128, 1])."""
+         o = nl.ndarray((P, Hs), dtype=bf16, buffer=nl.sbuf)
+         sq = nl.ndarray((P, Hs // 512), dtype=f32, buffer=nl.sbuf)
+         for c in range(Hs // 512):
+             ps = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)
+-            for s_ in range(nt_i):
+-                nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s_, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
+-                                  moving=wdn[:, s_, c * 512: (c + 1) * 512].view(WX4),
+-                                  stationary_scale=hsb[:, s_, :], moving_scale=sdn[:, s_, c * 512: (c + 1) * 512])
++            if DQ:
++                dn_mm_dq(ps, hb, wdn, sdn, c)
++            else:
++                for s_ in range(nt_i):
++                    nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s_, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
++                                      moving=wdn[:, s_, c * 512: (c + 1) * 512].view(WX4),
++                                      stationary_scale=hsb[:, s_, :], moving_scale=sdn[:, s_, c * 512: (c + 1) * 512])
+             nisa.tensor_copy(dst=o[:, c * 512: (c + 1) * 512], src=ps)
+             junk = nl.ndarray((P, 512), dtype=f32, buffer=nl.sbuf)
+             nisa.activation(dst=junk, op=nl.square, data=o[:, c * 512: (c + 1) * 512], reduce_op=nl.add,
+@@ -1352,11 +1393,13 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+ 
+             def dn_fetch(b, col_i=col_i):
+                 cb = _plus(col_i, b)
+-                hb = nl.ndarray((P, nt_i, 4 * P), dtype=nl.uint8, buffer=nl.sbuf)
+-                hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
++                hb = nl.ndarray((P, nt_i, HBY), dtype=nl.uint8, buffer=nl.sbuf)
+                 # all 8 slices of the block in one DMA each (h_all is [rank][block][partition][bytes])
+-                _ddma(dst=hb, src=h_all.ap(pattern=[[4 * P, P], [NBX * P * 4 * P, nt_i], [1, 4 * P]], offset=0,
++                _ddma(dst=hb, src=h_all.ap(pattern=[[HBY, P], [NBX * P * HBY, nt_i], [1, HBY]], offset=0,
+                                            scalar_offset=cb, indirect_dim=0))
++                if DQ:
++                    return hb, None
++                hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
+                 _ddma(dst=hsb, src=hs_all.ap(pattern=[[P, P], [NBX * P * P, nt_i], [1, P]], offset=0, scalar_offset=cb,
+                                              indirect_dim=0))
+                 return hb, hsb
+@@ -1367,10 +1410,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
+                 sq = nl.ndarray((P, Hs // 512), dtype=f32, buffer=nl.sbuf)
+                 for c in range(Hs // 512):
+                     ps = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)
+-                    for s in range(nt_i):
+-                        nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
+-                                          moving=wdn[:, s, c * 512: (c + 1) * 512].view(WX4),
+-                                          stationary_scale=hsb[:, s, :], moving_scale=sdn[:, s, c * 512: (c + 1) * 512])
++                    if DQ:
++                        dn_mm_dq(ps, hb, wdn, sdn, c)
++                    else:
++                        for s in range(nt_i):
++                            nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
++                                              moving=wdn[:, s, c * 512: (c + 1) * 512].view(WX4),
++                                              stationary_scale=hsb[:, s, :],
++                                              moving_scale=sdn[:, s, c * 512: (c + 1) * 512])
+                     nisa.tensor_copy(dst=o[:, c * 512: (c + 1) * 512], src=ps)
+                     junk = nl.ndarray((P, 512), dtype=f32, buffer=nl.sbuf)
+                     nisa.activation(dst=junk, op=nl.square, data=o[:, c * 512: (c + 1) * 512], reduce_op=nl.add,
+diff --git a/sglang_neuron/models/ergo/kernels/mx_common.py b/sglang_neuron/models/ergo/kernels/mx_common.py
+index 30fb100..93f4f2b 100644
+--- a/sglang_neuron/models/ergo/kernels/mx_common.py
++++ b/sglang_neuron/models/ergo/kernels/mx_common.py
+@@ -18,6 +18,24 @@ TILE = P * Q
+ _WORD_TO_X4 = {nl.uint32: nl.float8_e4m3fn_x4, nl.uint16: nl.float4_e2m1fn_x4}
+ 
+ 
++def use_dequant() -> bool:
++    """True where the MX matmul does not exist (trn2, NeuronCore-v3): the routed experts then dequantise their MXFP4
++    words and use the ordinary matmul (kernels/experts_dq.py). ERGO_MX_DEQUANT=1/0 forces it; otherwise it follows the
++    platform target (trn3 keeps the MX path)."""
++    forced = _os.environ.get("ERGO_MX_DEQUANT", "").strip()
++    if forced in ("0", "1"):
++        return forced == "1"
++    from sglang_neuron.backend.stack import get_platform_target, normalize_target_family
++
++    return normalize_target_family(str(get_platform_target())) != "trn3"
++
++
++def has_vector_exp() -> bool:
++    """nisa.exponential (Vector-engine exp with fused row sum) exists on NeuronCore-v4 only; on trn2 every softmax
++    exponential stays on the Scalar engine's activation. Follows use_dequant() (same platform test, same override)."""
++    return not use_dequant()
++
++
+ def w_x4(word_dtype):
+     """The MX x4 dtype of an expert weight word dtype (uint32 -> MXFP8, uint16 -> MXFP4)."""
+     if word_dtype not in _WORD_TO_X4:
+diff --git a/sglang_neuron/models/ergo/launch.py b/sglang_neuron/models/ergo/launch.py
+index bbbc875..d07cd87 100644
+--- a/sglang_neuron/models/ergo/launch.py
++++ b/sglang_neuron/models/ergo/launch.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""The launch rules of Ergo (catalog.ModelSpec.launch_hooks): one aggregated server on a trn3.48xlarge, or one PD role
++"""The launch rules of Ergo (catalog.ModelSpec.launch_hooks): one aggregated server on a trn3.48xlarge or a trn2.48xlarge (LNC1), or one PD role
+ (``--disaggregation-mode prefill`` / ``decode`` with ``--disaggregation-transfer-backend nixl``) on each of two.
+ 
+ The platform runs ``apply_defaults``, ``kv_page_size`` and ``launch_problems`` in the launching process, before any
+@@ -105,7 +105,33 @@ SCRATCHPAD_PAGE_MB = (("aggregated", 1152), ("prefill", 1152), ("decode", 128))
+ # A rank's HBM (GiB), measured with neuron-monitor (docs/model-recipes/ergo.md, "HBM budget"): what bounds a launch is
+ # the rank's 18 GiB (a trn3 device's 144 GiB over its 8 ranks), not a count of loaded programs (an earlier "9th program fails"
+ # was the 3.5 GiB scratchpad page leaving no HBM)
+-HBM_RANK_GIB = 18.0
++HBM_RANK_GIB = 18.0          # trn3
++# A rank's HBM by platform family: a device's HBM over its 8 NeuronCores at LNC1 (trn3 144 GiB, trn2 96 GiB). The 128-rank
++# grid (16 devices x 8) is the same on trn2.48xlarge at LNC1, so only the budget differs.
++HBM_RANK_GIB_BY_TARGET = {"trn3": 18.0, "trn2": 12.0}
++TARGET_ENV = "NEURON_PLATFORM_TARGET_OVERRIDE"
++
++
++def platform_family(environ=os.environ):
++    """The platform family ("trn2", "trn3"): NEURON_PLATFORM_TARGET_OVERRIDE, else the runtime's instance family, else
++    None (no Neuron runtime in this process: the trn3 budget stays)."""
++    target = environ.get(TARGET_ENV, "").strip()
++    if not target:
++        try:
++            from sglang_neuron.backend.stack import get_platform_target
++
++            target = str(get_platform_target())
++        except Exception:
++            return None
++    for family in HBM_RANK_GIB_BY_TARGET:
++        if target.startswith(family):
++            return family
++    return None
++
++
++def hbm_rank_gib(environ=os.environ) -> float:
++    return HBM_RANK_GIB_BY_TARGET.get(platform_family(environ), HBM_RANK_GIB)
++
+ WEIGHTS_GIB = 12.77          # the 21 layer stacks, head and embedding: 13.71e9 B with either expert layout
+ TP_EXPERTS_GIB = 8.25        # the expert-TP routed experts an aggregated server would hold beside the EP ones
+ # MXFP4 routed experts (a pack whose up_w holds uint16 x4 words, pack_model.py of an mxfp4 checkpoint): half the MXFP8
+@@ -230,7 +256,7 @@ def hbm_budget(server_args, small: bool, environ=os.environ, resume: bool = Fals
+              "runtime": dict(RUNTIME_GIB)[kind],
+              "scratchpad": page + SCRATCH_EXTRA_GIB,
+              "programs": sum(n * dict(PROGRAM_GIB)[k] for k, n in programs.items())}
+-    parts["free"] = HBM_RANK_GIB - sum(parts.values())
++    parts["free"] = hbm_rank_gib(environ) - sum(parts.values())
+     return parts
+ 
+ 
+@@ -364,7 +390,7 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
+     problems += _role_problems(server_args)
+     if _int(server_args, "tp_size") != WORLD:
+         problems.append(f"--tp-size {_int(server_args, 'tp_size')}: the kernels run on the {WORLD} NeuronCores of a "
+-                        f"trn3.48xlarge; launch with --tp-size {WORLD}")
++                        f"trn3.48xlarge or a trn2.48xlarge at LNC1; launch with --tp-size {WORLD}")
+     if _int(server_args, "pp_size") != 1:
+         problems.append("--pp-size: the kernels run every layer on every rank; launch without it")
+     if _int(server_args, "ep_size") != 1:
+@@ -418,7 +444,7 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
+     if budget is not None and budget["free"] < MIN_FREE_GIB:
+         what = " with the small prefill program" if small == "1" else ""
+         what += " with the resume program" if resume == "1" else ""
+-        problems.append(f"the rank's HBM{what}: {_budget_text(budget)} of {HBM_RANK_GIB:.0f} (a launch keeps "
++        problems.append(f"the rank's HBM{what}: {_budget_text(budget)} of {hbm_rank_gib(environ):.0f} (a launch keeps "
+                         f"{MIN_FREE_GIB} GiB free for its requests' tensors); launch with fewer "
+                         "--max-running-requests or a smaller --context-length"
+                         + (f", or {SMALL_ENV}=0" if small == "1" else "")
+diff --git a/tests/models/ergo/test_experts_dq.py b/tests/models/ergo/test_experts_dq.py
+new file mode 100644
+index 0000000..621257e
+--- /dev/null
++++ b/tests/models/ergo/test_experts_dq.py
+@@ -0,0 +1,164 @@
++# SPDX-License-Identifier: Apache-2.0
++"""trn2 MXFP4 dequantisation (kernels/experts_dq.py): the numpy reference against an independent decode, and the NKI
++tile against the reference in the simulator. Written on a laptop without running; run on a CPU instance."""
++import numpy as np
++import pytest
++
++from sglang_neuron.models.ergo.kernels import experts_dq as dq
++
++
++def _random_pack(rng, T=2, N=64):
++    words = rng.integers(0, 1 << 16, size=(dq.P, T, N), dtype=np.uint16)
++    scales = rng.integers(115, 135, size=(dq.GROUP_ROWS, T, N), dtype=np.uint8)
++    return words, scales
++
++
++def _independent_dense(words, scales):
++    """Weight [t * 512 + 4 p + j, n], decoded one element at a time from the format's definition."""
++    T, N = words.shape[1], words.shape[2]
++    out = np.zeros((T * 512, N), dtype=np.float64)
++    mags = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
++    for t in range(T):
++        for p in range(128):
++            for j in range(4):
++                for n in range(N):
++                    code = (int(words[p, t, n]) >> (4 * j)) & 0xF
++                    v = mags[code & 7] * (-1.0 if code & 8 else 1.0)
++                    out[t * 512 + 4 * p + j, n] = v * 2.0 ** (int(scales[p // 8, t, n]) - 127)
++    return out
++
++
++def test_reference_matches_element_by_element_decode():
++    words, scales = _random_pack(np.random.default_rng(0), T=2, N=16)
++    np.testing.assert_array_equal(dq.dequant_matrix_reference(words, scales), _independent_dense(words, scales))
++
++
++def test_scale_group_is_eight_partitions_by_four_slots():
++    words = np.full((dq.P, 1, 4), 0x2222, dtype=np.uint16)      # code 2 = 1.0 in every slot
++    scales = np.zeros((dq.GROUP_ROWS, 1, 4), dtype=np.uint8)
++    scales[:, 0, :] = (127 + np.arange(dq.GROUP_ROWS))[:, None]  # group s scaled by 2**s
++    w = dq.dequant_matrix_reference(words, scales)
++    for p in (0, 7, 8, 127):
++        assert np.all(w[4 * p:4 * p + 4] == 2.0 ** (p // 8))
++
++
++def test_tables():
++    assert dq.lut_e2m1().shape == (128, 16) and dq.lut_e2m1()[0, 9] == -0.5
++    assert dq.lut_e8m0()[0, 127] == 1.0 and dq.lut_e8m0()[0, 128] == 2.0 and dq.lut_e8m0()[0, 255] == 0.0
++    assert dq.onehot_groups().sum() == 128
++
++
++nki = pytest.importorskip("nki")
++
++
++def test_nki_tile_matches_reference_in_simulator():
++    import ml_dtypes
++    import nki.isa as nisa
++    import nki.language as nl
++
++    N = 64
++    words, scales = _random_pack(np.random.default_rng(1), T=1, N=N)
++
++    @nki.jit
++    def kern(w_hbm, s_hbm):
++        out = nl.ndarray((dq.P, 4, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)
++        w = nl.ndarray((dq.P, N), dtype=nl.uint16, buffer=nl.sbuf)
++        s = nl.ndarray((dq.GROUP_ROWS, N), dtype=nl.uint8, buffer=nl.sbuf)
++        lut = nl.ndarray((dq.P, 16), dtype=nl.float32, buffer=nl.sbuf)
++        oh = nl.ndarray((dq.GROUP_ROWS, dq.P), dtype=nl.bfloat16, buffer=nl.sbuf)
++        nisa.dma_copy(dst=w, src=w_hbm)
++        nisa.dma_copy(dst=s, src=s_hbm)
++        dq.build_tables(lut, oh)
++        d = dq.dequant_block(w, s, lut, oh)
++        nisa.dma_copy(dst=out, src=d)
++        return out
++
++    got = np.asarray(nki.simulate(kern)(words[:, 0, :], scales[:, 0, :])).astype(np.float32)
++    want = dq.dequant_tile_reference(words[:, 0, :], scales[:, 0, :]).transpose(1, 0, 2)   # [128, 4, N]
++    np.testing.assert_array_equal(got, want.astype(ml_dtypes.bfloat16).astype(np.float32))
++
++
++def test_nki_tile_in_the_mx_scale_layout_matches_reference_in_simulator():
++    """The prefill's scale tiles: group s on partition 32 (s // 4) + s % 4 of a [128, N] tile, every other partition
++    junk (255 = the bf16 infinity of byte << 7): the same dequantised tile as the dense [16, N] layout."""
++    import ml_dtypes
++    import nki.isa as nisa
++    import nki.language as nl
++
++    N = 64
++    words, scales = _random_pack(np.random.default_rng(3), T=1, N=N)
++    scales = np.random.default_rng(4).integers(120, 130, size=scales.shape, dtype=np.uint8)
++    mx = np.full((dq.P, N), 255, dtype=np.uint8)
++    for sg in range(16):
++        mx[32 * (sg // 4) + sg % 4] = scales[sg, 0, :]
++
++    @nki.jit
++    def kern(w_hbm, s_hbm):
++        out = nl.ndarray((dq.P, 4, N), dtype=nl.bfloat16, buffer=nl.shared_hbm)
++        w = nl.ndarray((dq.P, N), dtype=nl.uint16, buffer=nl.sbuf)
++        s = nl.ndarray((dq.P, N), dtype=nl.uint8, buffer=nl.sbuf)
++        lut = nl.ndarray((dq.P, 16), dtype=nl.float32, buffer=nl.sbuf)
++        oh = nl.ndarray((dq.P, dq.P), dtype=nl.bfloat16, buffer=nl.sbuf)
++        nisa.dma_copy(dst=w, src=w_hbm)
++        nisa.dma_copy(dst=s, src=s_hbm)
++        dq.build_tables(lut, oh)
++        d = dq.dequant_block(w, s, lut, oh)
++        nisa.dma_copy(dst=out, src=d)
++        return out
++
++    got = np.asarray(nki.simulate(kern)(words[:, 0, :], mx)).astype(np.float32)
++    want = dq.dequant_tile_reference(words[:, 0, :], scales[:, 0, :]).transpose(1, 0, 2)
++    np.testing.assert_array_equal(got, want.astype(ml_dtypes.bfloat16).astype(np.float32))
++
++
++def test_expert_mlp_on_one_rank_matches_reference_in_simulator():
++    """up (4 slot matmuls a tile, x transposed onto the partitions) -> relu^2 -> bf16 h slot -> down, the helpers
++    decode/moe.py calls, on one rank's slice (H = 1024, I-slice 512, 512 output columns) against dense numpy."""
++    import ml_dtypes
++    import nki.isa as nisa
++    import nki.language as nl
++
++    B, H, ISL, HS = 4, 1024, 512, 512
++    rng = np.random.default_rng(2)
++    x = rng.standard_normal((B, H)).astype(ml_dtypes.bfloat16)
++    wu, su = _random_pack(rng, T=H // 512, N=ISL)
++    wd, sd = _random_pack(rng, T=1, N=HS)
++    su = rng.integers(122, 126, size=su.shape, dtype=np.uint8)
++    sd = rng.integers(122, 126, size=sd.shape, dtype=np.uint8)
++
++    @nki.jit
++    def kern(x_h, wu_h, su_h, wd_h, sd_h):
++        out = nl.ndarray((B, HS), dtype=nl.float32, buffer=nl.shared_hbm)
++        lut = nl.ndarray((dq.P, 16), dtype=nl.float32, buffer=nl.sbuf)
++        oh = nl.ndarray((dq.GROUP_ROWS, dq.P), dtype=nl.bfloat16, buffer=nl.sbuf)
++        dq.build_tables(lut, oh)
++        xb = nl.ndarray((B, H), dtype=nl.bfloat16, buffer=nl.sbuf)
++        nisa.dma_copy(dst=xb, src=x_h)
++        wut = nl.ndarray((dq.P, H // 512, ISL), dtype=nl.uint16, buffer=nl.sbuf)
++        nisa.dma_copy(dst=wut, src=wu_h)
++        sut = nl.ndarray((16, H // 512, ISL), dtype=nl.uint8, buffer=nl.sbuf)
++        nisa.dma_copy(dst=sut, src=su_h)
++        wdt = nl.ndarray((dq.P, 1, HS), dtype=nl.uint16, buffer=nl.sbuf)
++        nisa.dma_copy(dst=wdt, src=wd_h)
++        sdt = nl.ndarray((16, 1, HS), dtype=nl.uint8, buffer=nl.sbuf)
++        nisa.dma_copy(dst=sdt, src=sd_h)
++        xT = dq.transpose_slots(xb, H)
++        ps = dq.up_gemm(xT, wut, sut, lut, oh, H // 512, B, ISL)
++        hc = dq.h_slots(ps, B, ISL)
++        pss = dq.down_gemm(hc.reshape((dq.P, 1, 4 * B)), wdt, sdt, lut, oh, 1, B, HS)
++        o = nl.ndarray((B, HS), dtype=nl.float32, buffer=nl.sbuf)
++        for c, p in enumerate(pss):
++            nisa.tensor_copy(dst=o[:, c * 512:(c + 1) * 512], src=p)
++        nisa.dma_copy(dst=out, src=o)
++        return out
++
++    got = np.asarray(nki.simulate(kern)(x, wu, su, wd, sd)).astype(np.float64)
++    bf = lambda a: np.asarray(a, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float64)
++    pre = x.astype(np.float64) @ bf(dq.dequant_matrix_reference(wu, su))
++    h = bf(bf(np.maximum(pre, 0.0)) ** 2)
++    want = h @ bf(dq.dequant_matrix_reference(wd, sd))
++    rel = np.linalg.norm(got - want) / np.linalg.norm(want)
++    assert np.linalg.norm(want) > 0 and rel < 2e-2, rel
++    # control: a wrong scale layout must be caught
++    bad = h @ bf(dq.dequant_matrix_reference(wd, np.roll(sd, 1, axis=0)))
++    assert np.linalg.norm(got - bad) / np.linalg.norm(bad) > 0.2
+diff --git a/tools/device/cc_probe.py b/tools/device/cc_probe.py
+new file mode 100644
+index 0000000..f879b13
+--- /dev/null
++++ b/tools/device/cc_probe.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Probe NKI collectives over Ergo's replica groups on 128 ranks (LNC1), under nki-library's collective harness: does
++the runtime execute them on this platform? One program runs the collectives of PROBE_OPS in order, e.g.
++``ag:dev,ag:head,ag:world`` (ag all_gather, a2a all_to_all, ar all_reduce, rs reduce_scatter; dev = the 8 ranks of a
++device, head = rank j of each of the 16 devices, world = all 128), each from a PROBE_ROWS x PROBE_COLS buffer (uint8
++for ag / a2a, fp32 for ar / rs), each into its own destination. Returns the first 128 rows of the last destination.
++
++    cp tools/device/cc_probe.py <nki-library>/test/integration/
++    PROBE_OPS=ag:dev,ag:head,ag:world PYTHONPATH=$PWD/src:$PWD python -m pytest -c test/pytest.ini \
++      -p test.utils.pytest_plugin test/integration/cc_probe.py --platform-target trn2 --test-mode compile-and-infer
++"""
++import os
++
++import nki
++import nki.collectives as ncc
++import nki.isa as nisa
++import nki.language as nl
++import numpy as np
++from nki.collectives import ReplicaGroup
++
++from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, NKICompilationMode
++from test.utils.unit_test_collective_framework import CollectiveUnitTestFramework
++
++N, POS = 128, 8
++GROUPS = {"dev": [list(range(POS * k, POS * k + POS)) for k in range(N // POS)],
++          "head": [list(range(j, N, POS)) for j in range(POS)],
++          "world": [list(range(N))]}
++OPS = [tuple(s.split(":")) for s in os.environ.get("PROBE_OPS", "ag:dev").split(",")]
++ROWS = int(os.environ.get("PROBE_ROWS", "256"))
++COLS = int(os.environ.get("PROBE_COLS", "512"))
++FLOAT = any(op in ("ar", "rs") for op, _ in OPS)
++DT, NDT = (nl.float32, np.float32) if FLOAT else (nl.uint8, np.uint8)
++
++
++def _rows_out(op, g):
++    n = len(GROUPS[g][0])
++    return {"ag": ROWS * n, "a2a": ROWS, "ar": ROWS, "rs": ROWS // n}[op]
++
++
++OUT_ROWS = min(128, _rows_out(*OPS[-1]))
++
++
++def _copy(dst, src, rows):
++    for r0 in range(0, rows, 128):
++        m = min(128, rows - r0)
++        t = nl.ndarray((128, COLS), dtype=DT, buffer=nl.sbuf)[:m]
++        nisa.dma_copy(dst=t, src=src[r0:r0 + m])
++        nisa.dma_copy(dst=dst[r0:r0 + m], src=t)
++
++
++@nki.jit
++def cc_probe(x, dev=None, head=None, world=None):
++    grp = {"dev": dev, "head": head, "world": world}
++    src = nl.ndarray((ROWS, COLS), dtype=DT, buffer=nl.private_hbm, name="pr_src")
++    _copy(src, x, ROWS)
++    dst = None
++    for i, (op, g) in enumerate(OPS):
++        dst = nl.ndarray((_rows_out(op, g), COLS), dtype=DT, buffer=nl.private_hbm, name=f"pr_dst{i}")
++        if op == "ag":
++            ncc.all_gather(dsts=[dst], srcs=[src], replica_group=grp[g], collective_dim=0)
++        elif op == "a2a":
++            ncc.all_to_all(srcs=[src], dsts=[dst], replica_group=grp[g], collective_dim=0)
++        elif op == "ar":
++            ncc.all_reduce(srcs=[src], dsts=[dst], replica_group=grp[g], op=nl.add)
++        else:
++            ncc.reduce_scatter(srcs=[src], dsts=[dst], replica_group=grp[g], op=nl.add, collective_dim=0)
++    out = nl.ndarray((OUT_ROWS, COLS), dtype=DT, buffer=nl.shared_hbm)
++    _copy(out, dst, OUT_ROWS)
++    return out
++
++
++def create(rank_id):
++    rng = np.random.default_rng(1000 + rank_id)
++    x = rng.standard_normal((ROWS, COLS)).astype(NDT) if FLOAT else rng.integers(0, 256, (ROWS, COLS), dtype=np.uint8)
++    return {"x": x, "dev": ReplicaGroup(GROUPS["dev"]), "head": ReplicaGroup(GROUPS["head"]),
++            "world": ReplicaGroup(GROUPS["world"])}
++
++
++def ref(x, dev=None, head=None, world=None):
++    return {"out": np.zeros((OUT_ROWS, COLS), NDT)}
++
++
++def test_cc_probe(test_manager, platform_target):
++    CollectiveUnitTestFramework(test_manager, cc_probe, ref, create, N).run_test(
++        test_config=None,
++        compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1,
++                                   nki_compilation_mode=NKICompilationMode.tracer),
++        output_keys=["out"], rtol=1.0, atol=1e9,
++        inference_args=InferenceArgs(collective_ranks=N, enable_determinism_check=False, num_runs=1,
++                                     profile_all_runs=False),
++    )
+diff --git a/tools/device/check_layer_device.py b/tools/device/check_layer_device.py
+new file mode 100644
+index 0000000..9045935
+--- /dev/null
++++ b/tools/device/check_layer_device.py
+@@ -0,0 +1,164 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compare ergo_layer_device_check.py's hardware outputs with the reference layer, rank by rank.
++
++Usage: ERGO_SN=<this repo> PYTHONPATH=<this repo> python tools/device/check_layer_device.py <infer_result dir> \
++    --case pl_local|pl_global|pl_dense
++
++The reference is modeling_ergo.ErgoDecoderLayer's forward written out in torch (fp32 math, bf16 roundings where the
++reference's bf16 branch rounds), on the full weights rebuilt from the per-rank operands the kernel took (the same
++seeds): the 8 positions' qkv / o_proj / shared / dense slices, every device's experts decoded from MXFP4 by
++kernels/experts_dq.py. Chunk 0 of a 16384-token prompt: positions 0 .. 16383, no prior. Prints per rank the relative
++L2 error of its 128 rows, the share of rows above 5e-2, NaN / Inf counts, and a summary; exits 0 when every rank is
++finite and within --tol.
++"""
++import argparse
++import importlib.util
++import os
++import sys
++import time
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++
++
++def bf(t):
++    return t.to(torch.bfloat16).to(torch.float32)
++
++
++def rms(x, w, eps):
++    return F.rms_norm(x, (x.shape[-1],), w, eps)
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("result_dir")
++    ap.add_argument("--case", required=True, choices=["pl_local", "pl_global", "pl_dense"])
++    ap.add_argument("--tol", type=float, default=3e-2)
++    args = ap.parse_args(argv)
++    os.environ["ERGO_CASE"] = args.case
++    os.environ["ERGO_NO_HARNESS"] = "1"
++    torch.set_num_threads(os.cpu_count() or 8)
++    here = os.path.dirname(os.path.abspath(__file__))
++    spec = importlib.util.spec_from_file_location("chk_layer", os.path.join(here, "ergo_layer_device_check.py"))
++    m = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(m)
++    from sglang_neuron.models.ergo.kernels.experts_dq import dequant_matrix_reference as dqm
++
++    H, D, NQ, T, POS, EPS = m.H, m.D, m.NQ, m.T, m.POS, m.EPS
++    t0 = time.time()
++    cw = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in m.common_weights().items()}
++    pw = [m.position_weights(j) for j in range(POS)]
++    cat = lambda key, axis: torch.from_numpy(np.concatenate([np.asarray(p[key], np.float32) for p in pw], axis))  # noqa
++    X = torch.from_numpy(m.chunk_rows())
++
++    # ---------------- attention ----------------
++    xn = bf(rms(X, cw["attn_norm"][0], EPS))
++    wqkv = [torch.from_numpy(np.asarray(p["wqkv"], np.float32)) for p in pw]
++    qkv = [bf(xn @ w) for w in wqkv]                                   # [T, 1280] per KV head j
++    inv = 1.0 / m.THETA ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
++    ang = torch.outer(torch.arange(T, dtype=torch.float64), inv)
++    cos, sin = ang.cos().float(), ang.sin().float()                   # [T, 64] per pair
++
++    def rope(x):                                                       # x [T, n, D] interleaved pairs
++        x0, x1 = x[..., 0::2], x[..., 1::2]
++        c, s = cos[:, None, :], sin[:, None, :]
++        return torch.stack([x0 * c - x1 * s, x1 * c + x0 * s], -1).flatten(-2)
++
++    sc = D ** -0.5
++    attn = torch.empty(T, 64 * D)
++    for j in range(POS):
++        q = qkv[j][:, :NQ * D].reshape(T, NQ, D)
++        k = qkv[j][:, NQ * D:(NQ + 1) * D].reshape(T, 1, D)
++        v = qkv[j][:, (NQ + 1) * D:]
++        q, k = bf(rms(q, cw["qn"][0], EPS)), bf(rms(k, cw["kn"][0], EPS))
++        if not m.IS_GLOBAL:
++            q, k = bf(rope(q)), bf(rope(k))
++        k = k[:, 0]
++        for h in range(NQ):
++            qh = q[:, h]
++            out = torch.empty(T, D)
++            B = 512
++            for q0 in range(0, T, B):
++                k0 = 0 if m.IS_GLOBAL else max(0, q0 - 511)
++                s = (qh[q0:q0 + B] @ k[k0:q0 + B].T) * sc
++                qi = torch.arange(q0, q0 + B)[:, None]
++                ki = torch.arange(k0, q0 + B)[None]
++                mask = ki > qi
++                if not m.IS_GLOBAL:
++                    mask |= ki < qi - 511
++                s = s.masked_fill(mask, float("-inf"))
++                p = bf(torch.softmax(s, -1))
++                out[q0:q0 + B] = p @ v[k0:q0 + B]
++            attn[:, (j * NQ + h) * D:(j * NQ + h + 1) * D] = bf(out)
++    o = bf(attn @ cat("wo", 0))
++    del attn, qkv
++    a = rms(o, cw["post_attn_norm"][0], EPS)
++    h1 = cw["gres_attn"][0] * a + cw["gres_attn"][1] * X
++    print(f"attention done {time.time() - t0:.0f}s", flush=True)
++
++    # ---------------- FFN ----------------
++    xf = bf(rms(h1, cw["ffn_norm"][0], EPS))
++    if m.IS_MOE:
++        logits = xf @ cw["gate"]
++        s = torch.sigmoid(logits)
++        idx = (s + cw["router_bias"][0]).topk(m.TOPK, dim=-1).indices
++        w = s.gather(1, idx)
++        w = bf(w / (w.sum(-1, keepdim=True) + 1e-20) * m.RSF)
++        moe = torch.zeros(T, H)
++        for d in range(m.DEVICES):
++            ew = [m.expert_weights(d * POS + j) for j in range(POS)]
++            for e in range(m.E):
++                g = 16 * d + e
++                sel = idx == g
++                rows = sel.any(1).nonzero()[:, 0]
++                if rows.numel() == 0:
++                    continue
++                wt = (w * sel).sum(1)[rows]
++                up = torch.from_numpy(np.concatenate(
++                    [dqm(ew[j]["up_w"][e].view(np.uint16), ew[j]["up_s"][e]) for j in range(POS)], 1))
++                hh = bf(bf(torch.relu(bf(xf[rows] @ up))) ** 2)
++                del up
++                dn = torch.from_numpy(np.concatenate(
++                    [dqm(ew[j]["dn_w"][e].view(np.uint16), ew[j]["dn_s"][e]) for j in range(POS)], 1))
++                oe = bf(hh @ dn)
++                esc = torch.from_numpy(np.concatenate([ew[j]["esc"][e] for j in range(POS)]))
++                moe[rows] += bf(rms(oe, esc, EPS)) * wt[:, None]
++            print(f"  experts of device {d} done {time.time() - t0:.0f}s", flush=True)
++        moe = bf(moe)
++        hs = bf(bf(torch.relu(bf(xf @ cat("sh_up", 1)))) ** 2)
++        sh = bf(rms(bf(hs @ cat("sh_dn", 0)), cw["sh_scale"][0], EPS))
++        ffn = bf(moe + sh)
++    else:
++        hd = bf(bf(torch.relu(bf(xf @ cat("d_up", 1)))) ** 2)
++        ffn = bf(hd @ cat("d_dn", 0))
++    f = rms(ffn, cw["post_ffn_norm"][0], EPS)
++    ref = (cw["gres_ffn"][0] * f + cw["gres_ffn"][1] * h1).numpy()
++    print(f"reference done {time.time() - t0:.0f}s", flush=True)
++
++    bad, worst = 0, 0.0
++    for r in range(m.N):
++        wdir = os.path.join(args.result_dir, f"output_worker_{r}")
++        names = sorted(n for n in (os.listdir(wdir) if os.path.isdir(wdir) else ()) if n.split(".")[0] == "out")
++        if not names:
++            print(f"rank {r:3d}: no output")
++            bad += 1
++            continue
++        o_ = np.fromfile(os.path.join(wdir, names[0]), dtype=np.float32).reshape(m.TR, H)
++        rf = ref[r * m.TR:(r + 1) * m.TR]
++        nan, inf = int(np.isnan(o_).sum()), int(np.isinf(o_).sum())
++        dif = np.nan_to_num(o_) - rf
++        rel = float(np.linalg.norm(dif) / np.linalg.norm(rf))
++        row = np.linalg.norm(dif, axis=1) / np.linalg.norm(rf, axis=1)
++        worst = max(worst, rel)
++        ok = nan == 0 and inf == 0 and rel <= args.tol
++        bad += not ok
++        if not ok or r % 16 == 0:
++            print(f"rank {r:3d}: rel_l2 {rel:.3e} rows>5e-2 {int((row > 5e-2).sum())}/{m.TR} max_row {row.max():.2e} "
++                  f"nan {nan} inf {inf}{'' if ok else '  <-- BAD'}", flush=True)
++    print(f"SUMMARY case={args.case} ranks={m.N} bad={bad} worst_rel_l2={worst:.3e} tol={args.tol}")
++    return 0 if bad == 0 else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/device/check_moe_device.py b/tools/device/check_moe_device.py
+new file mode 100644
+index 0000000..8a9eaa8
+--- /dev/null
++++ b/tools/device/check_moe_device.py
+@@ -0,0 +1,103 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compare ergo_moe_device_check.py's hardware outputs with a numpy reference, rank by rank.
++
++Usage: ERGO_CASE=prefill|decode [ERGO_T / ERGO_ROWS as the run] PYTHONPATH=<this repo>:<nki-library> \
++    python tools/device/check_moe_device.py <infer_result dir> [--runs 2] [--ranks 128]
++
++The reference is the expert MLP of each route on the device's experts with the full weights (all 8 ranks' slices,
++decoded by kernels/experts_dq.py), with the kernels' roundings: up GEMM -> bf16, relu -> bf16, square -> bf16, down
++GEMM -> bf16 o, sum of squares over the full H, y = bf16(o * rsqrt(ss / H + eps) * scale_e), times the route weight,
++summed in fp32. Prints per rank the relative L2 error, the max abs error, NaN / Inf counts and whether execution 2
++equals execution 1; exits 0 when every rank is within --tol (relative L2) and finite.
++"""
++import argparse
++import os
++import sys
++
++import ml_dtypes
++import numpy as np
++
++
++def bf(a):
++    return a.astype(ml_dtypes.bfloat16).astype(np.float32)
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("result_dir")
++    ap.add_argument("--runs", type=int, default=2)
++    ap.add_argument("--ranks", type=int, default=128)
++    ap.add_argument("--tol", type=float, default=2e-2)
++    args = ap.parse_args(argv)
++
++    # the test module's generators (same seeds); its harness imports are not needed here
++    sys.modules.setdefault("pytest", type(sys)("pytest"))
++    here = os.path.dirname(os.path.abspath(__file__))
++    import importlib.util
++    spec = importlib.util.spec_from_file_location("chk", os.path.join(here, "ergo_moe_device_check.py"))
++    src = open(spec.origin).read()
++    head = src[:src.index("import ml_dtypes  # noqa: E402")]
++    gen_src = src[src.index("N, DEVICES, POS = 128"):src.index("@nki.jit")]
++    g = {}
++    exec(head + "import ml_dtypes\nimport numpy as np\nclass ReplicaGroup:\n    def __init__(self, v): self.v = v\n"
++         + gen_src, g)
++    from sglang_neuron.models.ergo.kernels.experts_dq import dequant_matrix_reference as dqm
++
++    NR, HS, H, POS, E, TOPK = g["NR"], g["HS"], g["H"], g["POS"], g["E"], g["TOPK"]
++    x, mg = g["shared_inputs"]()
++    x = x.astype(np.float32)
++    w_r, id_r = mg[:, :TOPK], mg[:, TOPK:]
++    eps = 1e-12
++    worst, bad = 0.0, 0
++    for d in range(args.ranks // POS):
++        W = [g["rank_weights"](d * POS + j) for j in range(POS)]
++        ref = np.zeros((POS, NR, HS), np.float32)
++        for e in range(E):
++            gid = 16 * d + e
++            sel = id_r == gid
++            rows = np.nonzero(sel.any(1))[0]
++            if rows.size == 0:
++                continue
++            wt = (w_r * sel).sum(1)[rows]
++            up = np.concatenate([dqm(W[j]["up_w"][e].view(np.uint16), W[j]["up_s"][e]) for j in range(POS)], axis=1)
++            h = bf(bf(np.maximum(bf(x[rows] @ up), 0.0)) ** 2)
++            del up
++            os_ = []
++            for j in range(POS):
++                dn = dqm(W[j]["dn_w"][e].view(np.uint16), W[j]["dn_s"][e])
++                os_.append(bf(h @ dn))
++            ss = sum((o * o).sum(1) for o in os_)
++            rstd = 1.0 / np.sqrt(ss / H + eps)
++            for j in range(POS):
++                y = bf(os_[j] * rstd[:, None] * W[j]["esc"][e][None])
++                ref[j, rows] += y * wt[:, None]
++        for j in range(POS):
++            r = d * POS + j
++            wdir = os.path.join(args.result_dir, f"output_worker_{r}")
++            names = sorted((n for n in (os.listdir(wdir) if os.path.isdir(wdir) else ())
++                            if n == "out" or (n.startswith("out.") and n[4:].isdigit())),
++                           key=lambda n: int(n[4:] or 1) if n != "out" else 1)
++            outs = [np.fromfile(os.path.join(wdir, n), dtype=np.float32).reshape(NR, HS) for n in names]
++            if r == 0:
++                print(f"rank 0 output files: {names}")
++            o = outs[0] if outs else None
++            if o is None:
++                print(f"rank {r:3d}: no output")
++                bad += 1
++                continue
++            nan, inf = int(np.isnan(o).sum()), int(np.isinf(o).sum())
++            rel = float(np.linalg.norm(np.nan_to_num(o) - ref[j]) / max(np.linalg.norm(ref[j]), 1e-30))
++            mx = float(np.nanmax(np.abs(o - ref[j])))
++            same = f"{len(outs)} files, identical {all(np.array_equal(v, o) for v in outs[1:])}"
++            worst = max(worst, rel)
++            ok = nan == 0 and inf == 0 and rel <= args.tol
++            bad += not ok
++            if not ok or r % 16 == 0:
++                print(f"rank {r:3d}: rel_l2 {rel:.3e} max_abs {mx:.3e} ref_norm {np.linalg.norm(ref[j]):.3e} "
++                      f"nan {nan} inf {inf} runs_identical {same}{'' if ok else '  <-- BAD'}", flush=True)
++    print(f"SUMMARY case={g['CASE']} ranks={args.ranks} bad={bad} worst_rel_l2={worst:.3e} tol={args.tol}")
++    return 0 if bad == 0 else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/device/ergo_layer_device_check.py b/tools/device/ergo_layer_device_check.py
+new file mode 100644
+index 0000000..b97c885
+--- /dev/null
++++ b/tools/device/ergo_layer_device_check.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Hardware check of one whole Ergo prefill layer (kernels/layer.py layer_body) on all 128 ranks, chunk 0 of a
++16384-token prompt, seeded random weights in the pack's per-rank layout (pack_model.py). ``check_layer_device.py``
++recomputes the layer with the reference model's math (modeling_ergo.ErgoDecoderLayer, written out in torch) from the
++same seeds and compares every rank's rows.
++
++    cp tools/device/ergo_layer_device_check.py <nki-library>/test/integration/
++    cd <nki-library>
++    ERGO_SN=<this repo> ERGO_CASE=pl_local PYTHONPATH=$PWD/src:$PWD:<this repo> python -m pytest -c test/pytest.ini \
++      -p test.utils.pytest_plugin test/integration/ergo_layer_device_check.py --platform-target trn2 \
++      --test-mode compile-and-infer -rA -s
++    python <this repo>/tools/device/check_layer_device.py <the run's infer_result dir> --case pl_local
++
++ERGO_CASE: pl_local (sliding window 512, RoPE, MoE), pl_global (NoPE, full causal, MoE), pl_dense (local, the dense
++FFN of layer 0). The harness's own comparison is a placeholder; check_layer_device.py is the check.
++"""
++import os
++import sys
++import types
++
++import numpy as np
++
++_SN = os.environ.get("ERGO_SN")
++if _SN and "sglang_neuron" not in sys.modules:
++    _b = os.path.join(_SN, "sglang_neuron")
++    for _d, _sub, _f in os.walk(os.path.join(_b, "models")):
++        _n = "sglang_neuron" + _d[len(_b):].replace(os.sep, ".")
++        _m = types.ModuleType(_n)
++        _m.__path__ = [_d]
++        sys.modules[_n] = _m
++    _m = types.ModuleType("sglang_neuron")
++    _m.__path__ = [_b]
++    sys.modules["sglang_neuron"] = _m
++
++import ml_dtypes  # noqa: E402
++
++# ---------------------------------------------------------------- shapes and the seeded operands (shared with the check)
++N, DEVICES, POS = 128, 16, 8
++H, D, NQ, E, TOPK, NEXP = 8192, 128, 8, 16, 8, 256
++T, TR, TB = 16384, 128, 1024
++THETA = 1_000_000.0
++RSF = 8 ** 0.5
++EPS = 1e-12
++CASE = os.environ.get("ERGO_CASE", "pl_local")
++IS_GLOBAL = CASE == "pl_global"
++IS_MOE = CASE != "pl_dense"
++BF16 = np.dtype(ml_dtypes.bfloat16)
++
++
++def _bf(rng, shape, std):
++    return (rng.standard_normal(shape, dtype=np.float32) * std).astype(BF16)
++
++
++def gres_coef(s):
++    sg = 1.0 / (1.0 + np.exp(-s))
++    rc = np.sqrt(1.0 + sg) * np.exp(-0.5 * np.log1p(np.exp(s)))      # the reference's residual gate
++    return np.stack([sg, rc]).astype(np.float32)
++
++
++def common_weights():
++    rng = np.random.default_rng(1)
++    u = lambda shape: rng.uniform(0.5, 1.5, shape).astype(np.float32)  # noqa: E731
++    return dict(attn_norm=u((1, H)), post_attn_norm=u((1, H)), ffn_norm=u((1, H)), post_ffn_norm=u((1, H)),
++                gres_attn=gres_coef(rng.uniform(-2, 2, H).astype(np.float32)),
++                gres_ffn=gres_coef(rng.uniform(-2, 2, H).astype(np.float32)),
++                qn=u((1, D)), kn=u((1, D)), gate=_bf(rng, (H, NEXP), H ** -0.5),
++                router_bias=(rng.standard_normal((1, NEXP)) * 0.05).astype(np.float32), sh_scale=u((1, H)))
++
++
++def position_weights(j):
++    """Device position j's slices (TP8): KV head j's 8 q heads | k | v, its o_proj rows, its shared / dense slices."""
++    rng = np.random.default_rng(100 + j)
++    w = dict(wqkv=_bf(rng, (H, (NQ + 2) * D), H ** -0.5), wo=_bf(rng, (NQ * D, H), (64 * D) ** -0.5),
++             sh_up=_bf(rng, (H, 1024), H ** -0.5), sh_dn=_bf(rng, (1024, H), 8192 ** -0.5))
++    if not IS_MOE:
++        w.update(d_up=_bf(rng, (H, 4096), H ** -0.5), d_dn=_bf(rng, (4096, H), 32768 ** -0.5))
++    return w
++
++
++def expert_weights(rank):
++    """Rank (d, j): its device's 16 experts (16 d ..), up I-slice j / down H-slice j, MXFP4 words + E8M0 scales."""
++    d, j = divmod(rank, POS)
++    rng = np.random.default_rng(10_000 + rank)
++    return dict(gid=(16 * d + np.arange(E, dtype=np.float32))[None],
++                up_w=rng.integers(0, 1 << 16, size=(E, 128, 16, 512), dtype=np.uint16).view(np.int16),
++                up_s=rng.integers(116, 120, size=(E, 16, 16, 512), dtype=np.uint8),
++                dn_w=rng.integers(0, 1 << 16, size=(E, 128, 8, 1024), dtype=np.uint16).view(np.int16),
++                dn_s=rng.integers(116, 120, size=(E, 16, 8, 1024), dtype=np.uint8),
++                esc=rng.uniform(0.5, 1.5, size=(E, 1024)).astype(np.float32))
++
++
++def chunk_rows():
++    """h [T, H] fp32: the residual stream of the chunk's 16384 tokens (rank r holds rows 128 r ..)."""
++    return np.random.default_rng(7).standard_normal((T, H), dtype=np.float32)
++
++
++def cos_sin(d):
++    inv = (1.0 / THETA ** (np.arange(0, D, 2, dtype=np.float64) / D))
++    ang = np.outer(np.arange(d * TB, (d + 1) * TB, dtype=np.float64), inv)
++    return np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
++
++
++if __name__ == "__main__" or "pytest" in sys.modules and not os.environ.get("ERGO_NO_HARNESS"):
++    import nki  # noqa: E402
++    import nki.isa as nisa  # noqa: E402
++    import nki.language as nl  # noqa: E402
++    from nki.collectives import ReplicaGroup  # noqa: E402
++
++    from sglang_neuron.models.ergo.kernels.layer import _copy_hbm, layer_body  # noqa: E402
++    from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, NKICompilationMode  # noqa: E402
++    from test.utils.unit_test_collective_framework import CollectiveUnitTestFramework  # noqa: E402
++
++    DEV = ReplicaGroup([list(range(POS * k, POS * k + POS)) for k in range(DEVICES)])
++    HEAD = ReplicaGroup([list(range(j, N, POS)) for j in range(POS)])
++    WORLD = ReplicaGroup([list(range(N))])
++    C = 32768
++
++    @nki.jit
++    def ergo_layer_device_check(h, rinfo, cos, sin, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, gres_attn,
++                                gres_ffn, wqkv, qn, kn, wo, gate, router_bias, sh_up, sh_dn, sh_scale, gid, up_w,
++                                up_s, dn_w, dn_s, esc, d_up, d_dn, kst, vst, tails, dev=None, head=None, world=None):
++        di = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
++        nisa.dma_copy(dst=di, src=rinfo)
++        G = dict(T=T, Tb=TB, ndev=16, dev=dev, head=head, world=world, halo_pairs=None, cos=cos, sin=sin,
++                 dev_i=di[0:1, 0:1], pos_i=di[0:1, 1:2], chunk_i=di[0:1, 2:3], CT=0, ret_stores=False, flags=[],
++                 cap=0)
++        W = dict(attn_norm=attn_norm, post_attn_norm=post_attn_norm, ffn_norm=ffn_norm, post_ffn_norm=post_ffn_norm,
++                 gres_attn=gres_attn, gres_ffn=gres_ffn, wqkv=wqkv, qn=qn, kn=kn, wo=wo, gate=gate,
++                 router_bias=router_bias, rsf=RSF, sh_up=sh_up, sh_dn=sh_dn, sh_scale=sh_scale, gid=gid,
++                 up_w=up_w.view(nl.uint16), up_s=up_s, dn_w=dn_w.view(nl.uint16), dn_s=dn_s, esc=esc, d_up=d_up,
++                 d_dn=d_dn, kst=kst, vst=vst, tails=tails)
++        h_in = nl.ndarray((TR, H), dtype=nl.float32, buffer=nl.private_hbm, name="chk_hin")
++        _copy_hbm(h_in, h, TR, H, nl.float32)
++        h2 = layer_body(h_in, W, G, IS_GLOBAL, IS_MOE, C, EPS, "L")
++        out = nl.ndarray((TR, H), dtype=nl.float32, buffer=nl.shared_hbm)
++        _copy_hbm(out, h2, TR, H, nl.float32)
++        return out
++
++    _CACHE = {}
++
++    def create(rank_id):
++        if not _CACHE:
++            _CACHE.update(rows=chunk_rows(), common=common_weights(),
++                          pos=[position_weights(j) for j in range(POS)])
++        d, j = divmod(rank_id, POS)
++        cos, sin = cos_sin(d)
++        z = np.zeros
++        pw = dict(_CACHE["pos"][j])
++        if IS_MOE:
++            pw.update(d_up=z((128, 128), BF16), d_dn=z((128, 128), BF16))
++            ew = expert_weights(rank_id)
++        else:
++            ew = dict(gid=z((1, E), np.float32), up_w=z((E, 128, 16, 512), np.int16), up_s=z((E, 16, 16, 512), np.uint8),
++                      dn_w=z((E, 128, 8, 1024), np.int16), dn_s=z((E, 16, 8, 1024), np.uint8),
++                      esc=z((E, 1024), np.float32))
++        return dict(h=_CACHE["rows"][rank_id * TR:(rank_id + 1) * TR], rinfo=np.array([[d, j, 0, 0]], np.int32),
++                    cos=cos, sin=sin, **_CACHE["common"], **pw, **ew,
++                    kst=z((1, TB, D), BF16), vst=z((1, TB, D), BF16), tails=z((2, 512, D), BF16),
++                    dev=DEV, head=HEAD, world=WORLD)
++
++    def ref(h, rinfo, cos, sin, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn,
++            wo, gate, router_bias, sh_up, sh_dn, sh_scale, gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn, kst, vst,
++            tails, dev=None, head=None, world=None):
++        return {"out": np.zeros((TR, H), np.float32)}  # placeholder: check_layer_device.py is the check
++
++    def test_ergo_layer_device_check(test_manager, platform_target):
++        CollectiveUnitTestFramework(test_manager, ergo_layer_device_check, ref, create, N).run_test(
++            test_config=None,
++            compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1,
++                                       nki_compilation_mode=NKICompilationMode.tracer),
++            output_keys=["out"], rtol=1.0, atol=1e9,
++            inference_args=InferenceArgs(collective_ranks=N, enable_determinism_check=False,
++                                         num_runs=int(os.environ.get("ERGO_RUNS", "1")), profile_all_runs=False),
++        )
+diff --git a/tools/device/ergo_moe_device_check.py b/tools/device/ergo_moe_device_check.py
+new file mode 100644
+index 0000000..b23fa27
+--- /dev/null
++++ b/tools/device/ergo_moe_device_check.py
+@@ -0,0 +1,136 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Hardware check of the Ergo routed experts on all 128 ranks (EP16 x TP8, LNC1): the prefill body
++(kernels/moe_device.py moe_device_body, the T > SMALL_T path) or the decode body (decode/moe.py moe_decode_body), with
++seeded random MXFP4 weights, activations and routing. Every rank returns its H-slice of the device's routed-expert sum;
++``check_moe_device.py`` recomputes it in numpy (kernels/experts_dq.py's MXFP4 decode, the kernels' bf16 roundings) and
++compares rank by rank.
++
++Runs under nki-library's collective test harness (github.com/aws-neuron/nki-library at ad2f1b9), from its checkout:
++
++    cp tools/device/ergo_moe_device_check.py <nki-library>/test/integration/
++    cd <nki-library>
++    ERGO_SN=<this repo> ERGO_CASE=prefill PYTHONPATH=$PWD/src:$PWD:<this repo> python -m pytest -c test/pytest.ini \
++      -p test.utils.pytest_plugin test/integration/ergo_moe_device_check.py --platform-target trn2 \
++      --test-mode compile-and-infer -rA -s
++    python <this repo>/tools/device/check_moe_device.py <the run's infer_result dir> --case prefill
++
++ERGO_CASE: ``prefill`` (T = ERGO_T rows, 2048 by default, every rank sees all of them, the large path) or ``decode``
++(ERGO_ROWS rows, 4 by default). The harness's own comparison is a placeholder (rtol 1, atol 1e9);
++check_moe_device.py is the check.
++"""
++import os
++import sys
++import types
++
++import numpy as np
++
++_SN = os.environ.get("ERGO_SN")
++if _SN and "sglang_neuron" not in sys.modules:
++    # sglang_neuron/__init__ pulls the serving stack; the kernels need only their own modules
++    _b = os.path.join(_SN, "sglang_neuron")
++    for _d, _sub, _f in os.walk(os.path.join(_b, "models")):
++        _n = "sglang_neuron" + _d[len(_b):].replace(os.sep, ".")
++        _m = types.ModuleType(_n)
++        _m.__path__ = [_d]
++        sys.modules[_n] = _m
++    _m = types.ModuleType("sglang_neuron")
++    _m.__path__ = [_b]
++    sys.modules["sglang_neuron"] = _m
++
++import ml_dtypes  # noqa: E402
++import nki  # noqa: E402
++import nki.language as nl  # noqa: E402
++import pytest  # noqa: E402
++from nki.collectives import ReplicaGroup  # noqa: E402
++
++import nki.isa as nisa  # noqa: E402
++from sglang_neuron.models.ergo.decode.moe import moe_decode_body  # noqa: E402
++from sglang_neuron.models.ergo.kernels.moe_device import _zero_hbm, moe_device_body  # noqa: E402
++from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, NKICompilationMode  # noqa: E402
++from test.utils.unit_test_collective_framework import CollectiveUnitTestFramework  # noqa: E402
++
++N, DEVICES, POS = 128, 16, 8
++H, E, P, NTH, ISL, NTI, HS = 8192, 16, 128, 16, 512, 8, 1024
++TOPK, NEXP = 8, 256
++CASE = os.environ.get("ERGO_CASE", "prefill")
++T = int(os.environ.get("ERGO_T", "2048"))
++ROWS = int(os.environ.get("ERGO_ROWS", "4"))
++BP = 8 * max(1, (ROWS + 7) // 8)
++NR = T if CASE == "prefill" else BP
++C = int(os.environ.get("ERGO_C", "0")) or (-(-(T * TOPK + E * P + P) // 1024) * 1024)
++BF16 = np.dtype(ml_dtypes.bfloat16)
++DEV = ReplicaGroup([list(range(POS * k, POS * k + POS)) for k in range(DEVICES)])
++
++
++def shared_inputs():
++    """Rows and routing (identical on every rank): x [NR, H] bf16, meta [NR, 16] fp32 = [w_0..w_7 | id_0..id_7]."""
++    rng = np.random.default_rng(7)
++    x = rng.standard_normal((NR, H)).astype(BF16)
++    ids = np.stack([rng.choice(NEXP, TOPK, replace=False) for _ in range(NR)]).astype(np.float32)
++    w = rng.random((NR, TOPK)).astype(np.float32)
++    w /= w.sum(1, keepdims=True)
++    if CASE == "decode":       # pad rows (>= ROWS) carry no route
++        x[ROWS:] = 0
++        w[ROWS:] = 0
++        ids[ROWS:] = -1
++    return x, np.concatenate([w, ids], axis=1).astype(np.float32)
++
++
++def rank_weights(rank):
++    """Rank (d, j)'s operands: its device's 16 experts' up I-slice j and down H-slice j (MXFP4 words + E8M0 scales)."""
++    d, j = divmod(rank, POS)
++    rng = np.random.default_rng(10_000 + rank)
++    return dict(
++        gid=(16 * d + np.arange(E, dtype=np.float32))[None],
++        up_w=rng.integers(0, 1 << 16, size=(E, P, NTH, ISL), dtype=np.uint16).view(np.int16),
++        up_s=rng.integers(118, 122, size=(E, 16, NTH, ISL), dtype=np.uint8),
++        dn_w=rng.integers(0, 1 << 16, size=(E, P, NTI, HS), dtype=np.uint16).view(np.int16),
++        dn_s=rng.integers(118, 122, size=(E, 16, NTI, HS), dtype=np.uint8),
++        esc=rng.uniform(0.5, 1.5, size=(E, HS)).astype(np.float32),
++    )
++
++
++@nki.jit
++def ergo_moe_device_check(x, mg, gid, up_w, up_s, dn_w, dn_s, esc, dev=None):
++    if CASE == "prefill":
++        e_full = nl.ndarray((T + P, HS), dtype=nl.float32, buffer=nl.private_hbm, name="chk_efull")
++        _zero_hbm(e_full, nl.float32)
++        flag_sb = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
++        moe_device_body(x, mg, gid, up_w.view(nl.uint16), up_s, dn_w.view(nl.uint16), dn_s, esc, dev, POS, C, 1e-12,
++                        e_full, flag_sb, None, tag="chk", small=False)
++        out = nl.ndarray((T, HS), dtype=nl.float32, buffer=nl.shared_hbm)
++        for r0 in range(0, T, P):
++            t = nl.ndarray((P, HS), dtype=nl.float32, buffer=nl.sbuf)
++            nisa.dma_copy(dst=t, src=e_full[r0: r0 + P])
++            nisa.dma_copy(dst=out[r0: r0 + P], src=t)
++        return out
++    out = nl.ndarray((BP, HS), dtype=nl.float32, buffer=nl.shared_hbm)
++    moe_decode_body(x, mg, gid, up_w.view(nl.uint16), up_s, dn_w.view(nl.uint16), dn_s, esc, dev,
++                    ROWS + ROWS % 2, 1e-12, out, "mc")
++    return out
++
++
++_SHARED = None
++
++
++def create(rank_id):
++    global _SHARED
++    if _SHARED is None:
++        _SHARED = shared_inputs()
++    x, mg = _SHARED
++    return dict(x=x, mg=mg, **rank_weights(rank_id), dev=DEV)
++
++
++def ref(x, mg, gid, up_w, up_s, dn_w, dn_s, esc, dev=None):
++    return {"out": np.zeros((NR, HS), np.float32)}  # placeholder: check_moe_device.py is the check
++
++
++def test_ergo_moe_device_check(test_manager, platform_target):
++    CollectiveUnitTestFramework(test_manager, ergo_moe_device_check, ref, create, N).run_test(
++        test_config=None,
++        compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1,
++                                   nki_compilation_mode=NKICompilationMode.tracer),
++        output_keys=["out"], rtol=1.0, atol=1e9,
++        inference_args=InferenceArgs(collective_ranks=N, enable_determinism_check=False,
++                                     num_runs=int(os.environ.get("ERGO_RUNS", "2")), profile_all_runs=False),
++    )
+diff --git a/tools/kernels/ergo_attn_compile.py b/tools/kernels/ergo_attn_compile.py
+new file mode 100644
+index 0000000..3d828d1
+--- /dev/null
++++ b/tools/kernels/ergo_attn_compile.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile the Ergo prefill attention (kernels/attn_block.py: projections, q/k norm, RoPE, attention_cte, o_proj) for one
++attention-TP rank to a NEFF, no device (same path as tools/kernels/compile_smoke.py). Per-rank shapes of the 128-rank
++layout: H = 8192, nq = 8 query heads + 1 KV head of d = 128, a 1024-token block.
++
++    PYTHONPATH=$PWD python tools/kernels/ergo_attn_compile.py --out DIR --target trn2 --case local --case global
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import traceback
++from pathlib import Path
++
++CASES = {"local": dict(rope=True, window=512, S=512), "global": dict(rope=False, window=0, S=2048)}
++
++
++def build(name: str):
++    import ml_dtypes
++    import nki
++    import nki.isa as nisa
++    import nki.language as nl
++    import numpy as np
++
++    from sglang_neuron.models.ergo.kernels.attn_block import attn_core_oproj_body, attn_proj_body
++
++    c = CASES[name]
++    bf16 = np.dtype(ml_dtypes.bfloat16)
++    L, H, nq, d, S = 1024, 8192, 8, 128, c["S"]
++
++    @nki.jit
++    def kernel(x, w_qkv, q_norm_w, k_norm_w, cos, sin, k_prior, v_prior, prior_len, w_o):
++        q_hbm, k_blk, v_blk = attn_proj_body(x, w_qkv, q_norm_w, k_norm_w, cos, sin, c["rope"], 1e-12)
++        pul = nl.ndarray((1,), dtype=nl.int32, buffer=nl.private_hbm)
++        nisa.dma_copy(dst=pul.reshape((1, 1)), src=prior_len)
++        out = nl.ndarray((L, H), dtype=nl.float32, buffer=nl.shared_hbm)
++        attn = nl.ndarray((nq, L, d), dtype=nl.bfloat16, buffer=nl.shared_hbm)
++        attn_core_oproj_body(q_hbm, k_blk, v_blk, k_prior, v_prior, pul, w_o, c["window"], out, attn)
++        return out
++
++    z = np.zeros
++    return kernel, {
++        "x": z((L, H), bf16), "w_qkv": z((H, (nq + 2) * d), bf16), "q_norm_w": z((1, d), np.float32),
++        "k_norm_w": z((1, d), np.float32), "cos": z((L, d // 2), np.float32), "sin": z((L, d // 2), np.float32),
++        "k_prior": z((1, d, S), bf16), "v_prior": z((1, S, d), bf16), "prior_len": z((1, 1), np.int32),
++        "w_o": z((nq * d, H), bf16),
++    }
++
++
++def compile_case(name: str, out_dir: Path, target: str) -> dict:
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
++
++    rec = {"case": f"ergo_attn_{name}", "target": target}
++    work = out_dir / rec["case"]
++    work.mkdir(parents=True, exist_ok=True)
++    try:
++        kernel, inputs = build(name)
++        opts = CompileOptions(target=target, lnc=1, output_path=str(work / "file.neff"),
++                              artifacts_dir=str(work / "artifacts"))
++        if hasattr(opts, "disable_backend_optimizations"):
++            opts = opts.disable_backend_optimizations()
++        t0 = time.monotonic()
++        bir = compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++        t1 = time.monotonic()
++        args = [s.name for s in bir.descriptor.input_specs]
++        outs = [s.name for s in bir.descriptor.output_specs]
++        compiled = compile_bir_to_neff(opts, bir, [], args, outs)
++        t2 = time.monotonic()
++        neff = Path(compiled.neff_path)
++        rec.update(status="ok", trace_s=round(t1 - t0, 2), neuronx_cc_s=round(t2 - t1, 2),
++                   neff_bytes=neff.stat().st_size if neff.exists() else None)
++    except Exception as err:  # noqa: BLE001
++        rec.update(status="failed", error=f"{type(err).__name__}: {err}"[:1500], traceback=traceback.format_exc()[-2500:])
++    return rec
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--case", action="append", choices=sorted(CASES))
++    args = ap.parse_args(argv)
++    failed = 0
++    for name in args.case or sorted(CASES):
++        rec = compile_case(name, args.out, args.target)
++        failed += rec["status"] != "ok"
++        print(json.dumps(rec), flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/kernels/ergo_layer_compile.py b/tools/kernels/ergo_layer_compile.py
+new file mode 100644
+index 0000000..2fe8e5a
+--- /dev/null
++++ b/tools/kernels/ergo_layer_compile.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile one whole Ergo layer (prefill: kernels/layer.py layer_body; decode: decode/layer.py decode_layer_body) for one
++rank to a NEFF, no device (the path of tools/kernels/compile_smoke.py), at the per-rank shapes of the 128-rank layout.
++
++    ERGO_MX_DEQUANT=1 PYTHONPATH=$PWD python tools/kernels/ergo_layer_compile.py --out DIR --target trn2 --case pl_local
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import traceback
++from pathlib import Path
++
++H = 8192
++CASES = {
++    "pl_local": dict(kind="prefill", is_global=False, is_moe=True, CT=0),
++    "pl_global": dict(kind="prefill", is_global=True, is_moe=True, CT=1),
++    "pl_dense": dict(kind="prefill", is_global=False, is_moe=False, CT=0),
++    "dl_local": dict(kind="decode", is_global=False, is_moe=True),
++    "dl_global": dict(kind="decode", is_global=True, is_moe=True),
++}
++
++
++def _weights(np, bf16, dense_dims=True):
++    z = np.zeros
++    return dict(
++        attn_norm=z((1, H), np.float32), post_attn_norm=z((1, H), np.float32), ffn_norm=z((1, H), np.float32),
++        post_ffn_norm=z((1, H), np.float32), gres_attn=z((2, H), np.float32), gres_ffn=z((2, H), np.float32),
++        wqkv=z((H, 1280), bf16), qn=z((1, 128), np.float32), kn=z((1, 128), np.float32), wo=z((1024, H), bf16),
++        gate=z((H, 256), bf16), router_bias=z((1, 256), np.float32), sh_up=z((H, 1024), bf16), sh_dn=z((1024, H), bf16),
++        sh_scale=z((1, H), np.float32), gid=z((1, 16), np.float32),
++        up_w=z((16, 128, 16, 512), np.int16), up_s=z((16, 16, 16, 512), np.uint8),
++        dn_w=z((16, 128, 8, 1024), np.int16), dn_s=z((16, 16, 8, 1024), np.uint8), esc=z((16, 1024), np.float32),
++        d_up=z((H, 4096), bf16), d_dn=z((4096, H), bf16))
++
++
++def build(name: str):
++    import ml_dtypes
++    import nki
++    import nki.isa as nisa
++    import nki.language as nl
++    import numpy as np
++    from nki.collectives import ReplicaGroup
++
++    from sglang_neuron.models.ergo.serve import layout as L
++
++    c = CASES[name]
++    bf16 = np.dtype(ml_dtypes.bfloat16)
++    z = np.zeros
++    W = _weights(np, bf16)
++    M = L.meshes()
++    grp = lambda k: ReplicaGroup([list(g) for g in M[k]])  # noqa: E731
++    wkeys = list(W)
++
++    if c["kind"] == "prefill":
++        from sglang_neuron.models.ergo.kernels.layer import _copy_hbm, layer_body
++
++        T, Tr, Tb = 16384, 128, 1024
++        CT = c["CT"]
++        C = L.prefill_moe_capacity(T)
++        ins = dict(h=z((Tr, H), np.float32), rinfo=z((1, 4), np.int32), cos=z((Tb, 64), np.float32),
++                   sin=z((Tb, 64), np.float32), **W, kst=z((CT + 1, Tb, 128), bf16), vst=z((CT + 1, Tb, 128), bf16),
++                   tails=z((2, 512, 128), bf16))
++
++        @nki.jit
++        def kernel(h, rinfo, cos, sin, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv,
++                   qn, kn, wo, gate, router_bias, sh_up, sh_dn, sh_scale, gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn,
++                   kst, vst, tails):
++            di = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
++            nisa.dma_copy(dst=di, src=rinfo)
++            G = dict(T=T, Tb=Tb, ndev=16, dev=grp("dev"), head=grp("head"), world=grp("world"), halo_pairs=None, cos=cos,
++                     sin=sin, dev_i=di[0:1, 0:1], pos_i=di[0:1, 1:2], chunk_i=di[0:1, 2:3], CT=CT, ret_stores=False,
++                     flags=[], cap=0)
++            Wd = dict(attn_norm=attn_norm, post_attn_norm=post_attn_norm, ffn_norm=ffn_norm,
++                      post_ffn_norm=post_ffn_norm, gres_attn=gres_attn, gres_ffn=gres_ffn, wqkv=wqkv, qn=qn, kn=kn,
++                      wo=wo, gate=gate, router_bias=router_bias, rsf=2.8284271247461903, sh_up=sh_up, sh_dn=sh_dn,
++                      sh_scale=sh_scale, gid=gid, up_w=up_w.view(nl.uint16), up_s=up_s, dn_w=dn_w.view(nl.uint16),
++                      dn_s=dn_s, esc=esc, d_up=d_up, d_dn=d_dn, kst=kst, vst=vst, tails=tails)
++            h_in = nl.ndarray((Tr, H), dtype=nl.float32, buffer=nl.private_hbm, name="lt_hin")
++            _copy_hbm(h_in, h, Tr, H, nl.float32)
++            h2 = layer_body(h_in, Wd, G, c["is_global"], c["is_moe"], C, 1e-12, "L")
++            out = nl.ndarray((Tr, H), dtype=nl.float32, buffer=nl.shared_hbm)
++            _copy_hbm(out, h2, Tr, H, nl.float32)
++            return out
++
++        return kernel, ins
++
++    from sglang_neuron.models.ergo.decode.layer import (_dev_index, _flag_out, _load_bones, decode_layer_body)
++    from sglang_neuron.models.ergo.decode.attn import build_biases, store_ns
++    from sglang_neuron.models.ergo.kernels.layer import _copy_hbm
++
++    Tr, R, S, NBS, C = 1, 1, 7, 8, 2176
++    Bp = 8 * Tr
++    ins = dict(h=z((Tr, H), np.float32), rinfo=z((1, 4), np.int32), am=z((R, 8), np.float32),
++               kdst=z((Bp, 1), np.int32), ridx=z((Bp, 1), np.int32), gslot=z((R, 1), np.int32),
++               own=z((16, 1), np.int32), lsrc=z((R, 1), np.int32), cos=z((Bp, 64), np.float32),
++               sin=z((Bp, 64), np.float32), tcol=z((8 * S, 1), np.float32), cbias=z((8 * S, S), np.float32),
++               bones=z((128, 128), np.float32), **W, kst=z((R, NBS, 512, 128), bf16), vst=z((R, NBS, 512, 128), bf16),
++               kr=z((R + 1, 1024, 128), bf16), vr=z((R + 1, 1024, 128), bf16), rpos=z((R, 1024), np.float32))
++
++    @nki.jit
++    def kernel(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, attn_norm, post_attn_norm,
++               ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn, wo, gate, router_bias, sh_up, sh_dn,
++               sh_scale, gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn, kst, vst, kr, vr, rpos):
++        G = dict(Bp=Bp, R=R, S=S, eps=1e-12, C=C, dev=grp("dev"), head=grp("head"), cos=cos, sin=sin, flags=[],
++                 meta=dict(am=am, kdst=kdst, ridx=ridx, gslot=gslot, own=own, lsrc=lsrc),
++                 consts=dict(tcol=tcol, cbias=cbias), d_sb=_dev_index(rinfo), bones=_load_bones(bones, Tr),
++                 world=grp("world"), moe=None)
++        Wd = dict(attn_norm=attn_norm, post_attn_norm=post_attn_norm, ffn_norm=ffn_norm, post_ffn_norm=post_ffn_norm,
++                  gres_attn=gres_attn, gres_ffn=gres_ffn, wqkv=wqkv, qn=qn, kn=kn, wo=wo, gate=gate,
++                  router_bias=router_bias, rsf=2.8284271247461903, sh_up=sh_up, sh_dn=sh_dn, sh_scale=sh_scale,
++                  gid=gid, up_w=up_w.view(nl.uint16), up_s=up_s, dn_w=dn_w.view(nl.uint16), dn_s=dn_s, esc=esc,
++                  d_up=d_up, d_dn=d_dn)
++        st = dict(k=kst, v=vst) if c["is_global"] else dict(k=kr, v=vr, rpos=rpos)
++        lb, gb = build_biases(G["meta"], G["consts"], rpos, G["d_sb"], R, S, 8, store_ns(kst), "bb")
++        G["meta"].update(lbias=lb, gbias=gb)
++        h_in = nl.ndarray((Tr, H), dtype=nl.float32, buffer=nl.private_hbm, name="dl_hin")
++        _copy_hbm(h_in, h, Tr, H, nl.float32)
++        h2 = decode_layer_body(h_in, Wd, G, st, c["is_global"], c["is_moe"], "D")
++        out = nl.ndarray((Tr, H), dtype=nl.float32, buffer=nl.shared_hbm)
++        _copy_hbm(out, h2, Tr, H, nl.float32)
++        return out
++
++    return kernel, ins
++
++
++def compile_case(name: str, out_dir: Path, target: str) -> dict:
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
++
++    rec = {"case": f"ergo_layer_{name}", "target": target}
++    work = out_dir / rec["case"]
++    work.mkdir(parents=True, exist_ok=True)
++    try:
++        kernel, inputs = build(name)
++        opts = CompileOptions(target=target, lnc=1, output_path=str(work / "file.neff"),
++                              artifacts_dir=str(work / "artifacts"))
++        if hasattr(opts, "disable_backend_optimizations"):
++            opts = opts.disable_backend_optimizations()
++        t0 = time.monotonic()
++        bir = compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++        t1 = time.monotonic()
++        args = [s.name for s in bir.descriptor.input_specs]
++        outs = [s.name for s in bir.descriptor.output_specs]
++        compiled = compile_bir_to_neff(opts, bir, [], args, outs)
++        t2 = time.monotonic()
++        neff = Path(compiled.neff_path)
++        rec.update(status="ok", trace_s=round(t1 - t0, 2), neuronx_cc_s=round(t2 - t1, 2),
++                   neff_bytes=neff.stat().st_size if neff.exists() else None)
++    except Exception as err:  # noqa: BLE001
++        rec.update(status="failed", error=f"{type(err).__name__}: {err}"[:900], traceback=" | ".join(l.strip() for l in traceback.format_exc().splitlines() if "sglang_neuron" in l or "Error" in l)[-1800:])
++    return rec
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--case", action="append", choices=sorted(CASES))
++    args = ap.parse_args(argv)
++    failed = 0
++    for name in args.case or sorted(CASES):
++        rec = compile_case(name, args.out, args.target)
++        failed += rec["status"] != "ok"
++        print(json.dumps(rec), flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/kernels/ergo_moe_decode_compile.py b/tools/kernels/ergo_moe_decode_compile.py
+new file mode 100644
+index 0000000..9db4d3d
+--- /dev/null
++++ b/tools/kernels/ergo_moe_decode_compile.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile the Ergo decode routed-expert body (decode/moe.py moe_decode_body) for one rank to a NEFF, no device.
++
++Same path as tools/kernels/compile_smoke.py (nki.compiler.driver.compile_to_bir + neuronx-cc), at the per-rank shapes of
++the 128-rank layout: H = 8192, 16 experts a device, I-slice 512, H-slice 1024, MXFP4 words (uint16). The expert path is
++chosen by ERGO_MX_DEQUANT (1: trn2 dequantise + bf16 matmul, 0: the MX matmul of trn3); a target "trn2" needs 1.
++
++    ERGO_MX_DEQUANT=1 PYTHONPATH=$PWD python tools/kernels/ergo_moe_decode_compile.py --out DIR --target trn2 --rows 4
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import traceback
++from pathlib import Path
++
++
++def build(rows: int):
++    import ml_dtypes
++    import nki
++    import nki.language as nl
++    import numpy as np
++    from nki.collectives import ReplicaGroup
++
++    from sglang_neuron.models.ergo.decode.moe import moe_decode_body
++    from sglang_neuron.models.ergo.serve import layout as L
++
++    bf16 = np.dtype(ml_dtypes.bfloat16)
++    H, E, P, NTH, ISL, NTI, HS = 8192, 16, 128, 16, 512, 8, 1024
++    Bp = 8 * max(1, (rows + 7) // 8)
++    dev = L.meshes()["dev"]
++
++    @nki.jit
++    def kernel(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc):
++        out = nl.ndarray((Bp, HS), dtype=nl.float32, buffer=nl.shared_hbm)
++        grp = ReplicaGroup([list(g) for g in dev])
++        moe_decode_body(x_blk, mg, gid, up_w.view(nl.uint16), up_s, dn_w.view(nl.uint16), dn_s, esc, grp,
++                        rows + rows % 2, 1e-12, out, "mc")
++        return out
++
++    z = np.zeros
++    return kernel, {
++        "x_blk": z((Bp, H), bf16), "mg": z((Bp, 16), np.float32), "gid": z((1, E), np.float32),
++        "up_w": z((E, P, NTH, ISL), np.int16), "up_s": z((E, 16, NTH, ISL), np.uint8),
++        "dn_w": z((E, P, NTI, HS), np.int16), "dn_s": z((E, 16, NTI, HS), np.uint8),
++        "esc": z((E, HS), np.float32),
++    }
++
++
++def compile_case(rows: int, out_dir: Path, target: str) -> dict:
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
++
++    rec = {"case": f"ergo_moe_decode_rows{rows}", "target": target}
++    work = out_dir / rec["case"]
++    work.mkdir(parents=True, exist_ok=True)
++    try:
++        kernel, inputs = build(rows)
++        opts = CompileOptions(target=target, lnc=1, output_path=str(work / "file.neff"),
++                              artifacts_dir=str(work / "artifacts"))
++        if hasattr(opts, "disable_backend_optimizations"):
++            opts = opts.disable_backend_optimizations()
++        t0 = time.monotonic()
++        bir = compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++        t1 = time.monotonic()
++        args = [s.name for s in bir.descriptor.input_specs]
++        outs = [s.name for s in bir.descriptor.output_specs]
++        compiled = compile_bir_to_neff(opts, bir, [], args, outs)
++        t2 = time.monotonic()
++        neff = Path(compiled.neff_path)
++        rec.update(status="ok", trace_s=round(t1 - t0, 2), neuronx_cc_s=round(t2 - t1, 2),
++                   neff_bytes=neff.stat().st_size if neff.exists() else None)
++    except Exception as err:  # noqa: BLE001 -- report every case
++        rec.update(status="failed", error=f"{type(err).__name__}: {err}"[:1500], traceback=traceback.format_exc()[-3000:])
++    return rec
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--rows", type=int, action="append", help="decode rows B (default 4)")
++    args = ap.parse_args(argv)
++    failed = 0
++    for rows in args.rows or [4]:
++        rec = compile_case(rows, args.out, args.target)
++        failed += rec["status"] != "ok"
++        print(json.dumps(rec), flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/kernels/ergo_moe_prefill_compile.py b/tools/kernels/ergo_moe_prefill_compile.py
+new file mode 100644
+index 0000000..71345b0
+--- /dev/null
++++ b/tools/kernels/ergo_moe_prefill_compile.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile the Ergo prefill routed experts (kernels/moe_device.py ergo_moe_device) for one rank to a NEFF, no device
++(same path as tools/kernels/compile_smoke.py). Per-rank shapes of the 128-rank layout: H = 8192, 16 experts a device,
++I-slice 512, H-slice 1024, MXFP4 words (uint16), the 8 ranks of a device as the replica group.
++
++    ERGO_MX_DEQUANT=1 PYTHONPATH=$PWD python tools/kernels/ergo_moe_prefill_compile.py --out DIR --target trn2 --case small
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import traceback
++from pathlib import Path
++
++CASES = {"small": dict(T=1024, C=4096, small=True), "large": dict(T=2048, C=4096, small=False)}
++
++
++def build(name: str):
++    import ml_dtypes
++    import nki
++    import nki.language as nl
++    import numpy as np
++    from nki.collectives import ReplicaGroup
++
++    from sglang_neuron.models.ergo.kernels.moe_device import moe_device_body, _zero_hbm
++    from sglang_neuron.models.ergo.serve import layout as L
++
++    c = CASES[name]
++    bf16 = np.dtype(ml_dtypes.bfloat16)
++    H, E, P, NTH, ISL, NTI, HS = 8192, 16, 128, 16, 512, 8, 1024
++    T = c["T"]
++    dev = L.meshes()["dev"]
++
++    @nki.jit
++    def kernel(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc):
++        grp = ReplicaGroup([list(g) for g in dev])
++        e_full = nl.ndarray((T + P, HS), dtype=nl.float32, buffer=nl.private_hbm, name="efull")
++        _zero_hbm(e_full, nl.float32)
++        flag_sb = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
++        moe_device_body(xg, mg, gid, up_w.view(nl.uint16), up_s, dn_w.view(nl.uint16), dn_s, esc, grp, 8, c["C"],
++                        1e-12, e_full, flag_sb, None, tag="emd", small=c["small"])
++        out = nl.ndarray((T, HS), dtype=nl.float32, buffer=nl.shared_hbm)
++        for r0 in range(0, T, P):
++            t = nl.ndarray((P, HS), dtype=nl.float32, buffer=nl.sbuf)
++            import nki.isa as nisa
++            nisa.dma_copy(dst=t, src=e_full[r0: r0 + P])
++            nisa.dma_copy(dst=out[r0: r0 + P], src=t)
++        return out
++
++    z = np.zeros
++    return kernel, {
++        "xg": z((T, H), bf16), "mg": z((T, 16), np.float32), "gid": z((1, E), np.float32),
++        "up_w": z((E, P, NTH, ISL), np.int16), "up_s": z((E, 16, NTH, ISL), np.uint8),
++        "dn_w": z((E, P, NTI, HS), np.int16), "dn_s": z((E, 16, NTI, HS), np.uint8),
++        "esc": z((E, HS), np.float32),
++    }
++
++
++def compile_case(name: str, out_dir: Path, target: str) -> dict:
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
++
++    rec = {"case": f"ergo_moe_prefill_{name}", "target": target}
++    work = out_dir / rec["case"]
++    work.mkdir(parents=True, exist_ok=True)
++    try:
++        kernel, inputs = build(name)
++        opts = CompileOptions(target=target, lnc=1, output_path=str(work / "file.neff"),
++                              artifacts_dir=str(work / "artifacts"))
++        if hasattr(opts, "disable_backend_optimizations"):
++            opts = opts.disable_backend_optimizations()
++        t0 = time.monotonic()
++        bir = compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++        t1 = time.monotonic()
++        args = [s.name for s in bir.descriptor.input_specs]
++        outs = [s.name for s in bir.descriptor.output_specs]
++        compiled = compile_bir_to_neff(opts, bir, [], args, outs)
++        t2 = time.monotonic()
++        neff = Path(compiled.neff_path)
++        rec.update(status="ok", trace_s=round(t1 - t0, 2), neuronx_cc_s=round(t2 - t1, 2),
++                   neff_bytes=neff.stat().st_size if neff.exists() else None)
++    except Exception as err:  # noqa: BLE001
++        rec.update(status="failed", error=f"{type(err).__name__}: {err}"[:1500], traceback=traceback.format_exc()[-2500:])
++    return rec
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--case", action="append", choices=sorted(CASES))
++    args = ap.parse_args(argv)
++    failed = 0
++    for name in args.case or sorted(CASES):
++        rec = compile_case(name, args.out, args.target)
++        failed += rec["status"] != "ok"
++        print(json.dumps(rec), flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/kernels/ergo_prog_compile.py b/tools/kernels/ergo_prog_compile.py
+new file mode 100644
+index 0000000..f4499d4
+--- /dev/null
++++ b/tools/kernels/ergo_prog_compile.py
+@@ -0,0 +1,182 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile an Ergo prefill segment (kernels/layer.py ergo_segment, serve=True, 4 layers) or a decode step (decode/step.py
++ergo_dec_step, layers 0..3 with the device head) for one rank to a NEFF, no device (the path of tools/kernels/compile_smoke.py), at the per-rank shapes of the 128-rank layout.
++
++    ERGO_MX_DEQUANT=1 PYTHONPATH=$PWD python tools/kernels/ergo_prog_compile.py --out DIR --target trn2 --case pl_local
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++import traceback
++from pathlib import Path
++
++H = 8192
++CASES = {
++    "seg_first": dict(kind="segment", dense_first=True, CT=0, T=16384),
++    "seg_mid": dict(kind="segment", dense_first=False, CT=1, T=16384),
++    "seg_small": dict(kind="segment", dense_first=False, CT=0, T=8192),
++    "seg_resume": dict(kind="segment", dense_first=False, CT=1, T=4096, resume=True),
++    "step4": dict(kind="step", NL=4),
++    "step64": dict(kind="step", NL=64),
++    "first": dict(kind="first"),
++}
++
++
++def _weights(np, bf16, dense_dims=True):
++    z = np.zeros
++    return dict(
++        attn_norm=z((1, H), np.float32), post_attn_norm=z((1, H), np.float32), ffn_norm=z((1, H), np.float32),
++        post_ffn_norm=z((1, H), np.float32), gres_attn=z((2, H), np.float32), gres_ffn=z((2, H), np.float32),
++        wqkv=z((H, 1280), bf16), qn=z((1, 128), np.float32), kn=z((1, 128), np.float32), wo=z((1024, H), bf16),
++        gate=z((H, 256), bf16), router_bias=z((1, 256), np.float32), sh_up=z((H, 1024), bf16), sh_dn=z((1024, H), bf16),
++        sh_scale=z((1, H), np.float32), gid=z((1, 16), np.float32),
++        up_w=z((16, 128, 16, 512), np.int16), up_s=z((16, 16, 16, 512), np.uint8),
++        dn_w=z((16, 128, 8, 1024), np.int16), dn_s=z((16, 16, 8, 1024), np.uint8), esc=z((16, 1024), np.float32),
++        d_up=z((H, 4096), bf16), d_dn=z((4096, H), bf16))
++
++
++def build(name: str):
++    import ml_dtypes
++    import nki
++    import nki.language as nl
++    import numpy as np
++    from nki.collectives import ReplicaGroup
++
++    from sglang_neuron.models.ergo.serve import layout as L
++
++    c = CASES[name]
++    bf16 = np.dtype(ml_dtypes.bfloat16)
++    z = np.zeros
++    M = L.meshes()
++    grp = lambda k: ReplicaGroup([list(g) for g in M[k]])  # noqa: E731
++    W = _weights(np, bf16)
++    NPAGE, NRS = 3, 1
++
++    def u16(t):
++        return t.view(nl.uint16) if t.dtype == nl.int16 else t
++
++    if c["kind"] == "segment":
++        from sglang_neuron.models.ergo.kernels.layer import ergo_segment
++
++        T = c["T"]
++        Tr, Tb, resume = 128, T // 16, c.get("resume", False)      # h: 128 rows (the small / resume programs pad)
++        CT, df = c["CT"], c["dense_first"]
++        C = L.prefill_moe_capacity(T)
++        keys = [k for k in W if k not in ("d_up", "d_dn")]
++        ins = dict(h=z((Tr, H), np.float32), rinfo=z((1, 8), np.int32), cos=z((Tb, 64), np.float32),
++                   sin=z((Tb, 64), np.float32))
++        for k in keys:
++            ins["s_" + k] = np.zeros((4,) + W[k].shape, W[k].dtype)
++        ins.update(d_up=W["d_up"] if df else z((128, 128), bf16), d_dn=W["d_dn"] if df else z((128, 128), bf16),
++                   kst=z((16, NPAGE, 1024, 128), bf16), vst=z((16, NPAGE, 1024, 128), bf16),
++                   tails=z((48, NPAGE, 2, 512, 128), bf16), kr=z((48, NRS + 1, 1024, 128), bf16),
++                   vr=z((48, NRS + 1, 1024, 128), bf16), ptab=z((4, 1), np.int32))
++
++        @nki.jit
++        def kernel(h, rinfo, cos, sin, s_attn_norm, s_post_attn_norm, s_ffn_norm, s_post_ffn_norm, s_gres_attn,
++                   s_gres_ffn, s_wqkv, s_qn, s_kn, s_wo, s_gate, s_router_bias, s_sh_up, s_sh_dn, s_sh_scale, s_gid,
++                   s_up_w, s_up_s, s_dn_w, s_dn_s, s_esc, d_up, d_dn, kst, vst, tails, kr, vr, ptab):
++            r = ergo_segment(h, rinfo, cos, sin, s_attn_norm, s_post_attn_norm, s_ffn_norm, s_post_ffn_norm,
++                             s_gres_attn, s_gres_ffn, s_wqkv, s_qn, s_kn, s_wo, s_gate, s_router_bias, s_sh_up,
++                             s_sh_dn, s_sh_scale, s_gid, u16(s_up_w), s_up_s, u16(s_dn_w), s_dn_s, s_esc, d_up, d_dn,
++                             kst, vst, tails, kr=kr, vr=vr, ptab=ptab, dev=grp("dev"), head=grp("head"),
++                             world=grp("world"), dense_first=df, T=T, C=C, CT=CT, serve=True, Cap=0, resume=resume)
++            return r[0], r[1]
++
++        return kernel, ins
++
++    if c["kind"] == "first":
++        from sglang_neuron.models.ergo.decode.first import ergo_first_token
++
++        ins = dict(h=z((128, H), np.float32), rinfo=z((1, 8), np.int32), final_norm=z((1, H), np.float32),
++                   w_head=z((H, 2048), bf16), bones=z((128, 128), np.float32))
++
++        @nki.jit
++        def kernel(h, rinfo, final_norm, w_head, bones):
++            return ergo_first_token(h, rinfo, final_norm, w_head, bones, dev=grp("dev"), world=grp("world"),
++                                    T=16384)
++
++        return kernel, ins
++
++    from sglang_neuron.models.ergo.decode.step import ergo_dec_step
++
++    R, S, MAXC, NL = 1, 1, 2, c["NL"]
++    NG, NLOC = NL // 4, NL - NL // 4
++    Tr, Bp, C, NS = 1, 8, 2176, 2048
++    ins = dict(h=z((Tr, H), np.float32), rinfo=z((1, 4), np.int32), am=z((R, 8), np.float32),
++               kdst=z((Bp, 1), np.int32), ridx=z((Bp, 1), np.int32), gslot=z((R, 1), np.int32),
++               own=z((16 * NRS, 1), np.int32), lsrc=z((R, 1), np.int32), cos=z((Bp, 64), np.float32),
++               sin=z((Bp, 64), np.float32), tcol=z((8 * S, 1), np.float32), cbias=z((8 * S, S), np.float32),
++               bones=z((128, 128), np.float32))
++    for k in W:
++        if k not in ("d_up", "d_dn"):
++            ins["w_" + k] = np.zeros((NL,) + W[k].shape, W[k].dtype)
++    ins.update(d_up=W["d_up"], d_dn=W["d_dn"], kst=z((NG, NPAGE + 1, 1024, 128), bf16),
++               vst=z((NG, NPAGE + 1, 1024, 128), bf16), kr=z((NLOC, NRS + 1, 1024, 128), bf16),
++               vr=z((NLOC, NRS + 1, 1024, 128), bf16), rpos=z((R, 1024), np.float32),
++               final_norm=z((1, H), np.float32), w_head=z((H, 2048), bf16), ptab=z((R * MAXC, 1), np.int32))
++
++    @nki.jit
++    def kernel(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, w_attn_norm,
++               w_post_attn_norm, w_ffn_norm, w_post_ffn_norm, w_gres_attn, w_gres_ffn, w_wqkv, w_qn, w_kn, w_wo,
++               w_gate, w_router_bias, w_sh_up, w_sh_dn, w_sh_scale, w_gid, w_up_w, w_up_s, w_dn_w, w_dn_s, w_esc,
++               d_up, d_dn, kst, vst, kr, vr, rpos, final_norm, w_head, ptab):
++        r = ergo_dec_step(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, w_attn_norm,
++                          w_post_attn_norm, w_ffn_norm, w_post_ffn_norm, w_gres_attn, w_gres_ffn, w_wqkv, w_qn, w_kn,
++                          w_wo, w_gate, w_router_bias, w_sh_up, w_sh_dn, w_sh_scale, w_gid, u16(w_up_w), w_up_s,
++                          u16(w_dn_w), w_dn_s, w_esc, d_up, d_dn, kst, vst, kr, vr, rpos, final_norm=final_norm,
++                          w_head=w_head, ptab=ptab, dev=grp("dev"), head=grp("head"), world=grp("world"), L0=0,
++                          L1=NL, R=R, S=S, C=C, ret_state=False, NS=NS)
++        return r[0], r[2]
++
++    return kernel, ins
++
++
++def compile_case(name: str, out_dir: Path, target: str) -> dict:
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff
++
++    rec = {"case": f"ergo_prog_{name}", "target": target}
++    work = out_dir / rec["case"]
++    work.mkdir(parents=True, exist_ok=True)
++    try:
++        kernel, inputs = build(name)
++        opts = CompileOptions(target=target, lnc=1, output_path=str(work / "file.neff"),
++                              artifacts_dir=str(work / "artifacts"))
++        if hasattr(opts, "disable_backend_optimizations"):
++            opts = opts.disable_backend_optimizations()
++        t0 = time.monotonic()
++        bir = compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++        t1 = time.monotonic()
++        args = [s.name for s in bir.descriptor.input_specs]
++        outs = [s.name for s in bir.descriptor.output_specs]
++        compiled = compile_bir_to_neff(opts, bir, [], args, outs)
++        t2 = time.monotonic()
++        neff = Path(compiled.neff_path)
++        rec.update(status="ok", trace_s=round(t1 - t0, 2), neuronx_cc_s=round(t2 - t1, 2),
++                   neff_bytes=neff.stat().st_size if neff.exists() else None)
++    except Exception as err:  # noqa: BLE001
++        rec.update(status="failed", error=f"{type(err).__name__}: {err}"[:900], traceback=" | ".join(l.strip() for l in traceback.format_exc().splitlines() if "sglang_neuron" in l or "Error" in l)[-1800:])
++    return rec
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--case", action="append", choices=sorted(CASES))
++    args = ap.parse_args(argv)
++    failed = 0
++    for name in args.case or sorted(CASES):
++        rec = compile_case(name, args.out, args.target)
++        failed += rec["status"] != "ok"
++        print(json.dumps(rec), flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

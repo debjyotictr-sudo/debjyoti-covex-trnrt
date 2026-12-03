@@ -1,5 +1,18 @@
 **COVEX TrnRT** is a fork of [RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt) by [HolboxAI](https://github.com/HolboxAI) focused on pushing **GLM-5.3-Flash** up and right on the [InferenceX AgentX](benchmarks/README.md) Pareto curve on AWS Trainium2 (`trn2.48xlarge`). Only changes verified to beat the baseline curve (`≥ +3%` M tok/$ at matching concurrency, `≤ 2%` regression elsewhere, 5-shot GSM8K `≥ 97.0%`) merge into `main`; everything else stays on feature branches ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)).
 
+## Ergo on Trainium2 (this branch)
+
+This branch carries the port of Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`: 128 ranks at LNC1, MoE EP16 x TP8,
+from the Trainium3 implementation in sglang-neuron PR #28. Status on 3 Dec 2026, with the full results in
+[ergo_trn2/README.md](ergo_trn2/README.md):
+
+| Item | Status |
+|---|---|
+| Compile, every serving program, for trn2 | Done |
+| Routed experts (prefill and decode) on trn2 hardware, 128 ranks | 0 / 128 bad ranks, worst relative L2 2.3e-4 |
+| Full prefill layer on trn2 hardware | Blocked: no mesh algorithm for a cross-device all_to_all over 16 MiB; chunking fix in testing |
+| Real weights, AgentX c1 to c32 | Not started |
+
 ## GLM-5.3-Flash AgentX Baseline Curve
 
 <p align="center">
