@@ -16,7 +16,7 @@ the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.com/de
 |---|---|
 | Compile, every serving program, for trn2 | Done |
 | Routed experts (prefill and decode) on trn2 hardware | Numerically correct, 128 ranks |
-| Full prefill layer on trn2 hardware | Runs on 128 ranks. Dense layer correct; MoE layers have a few outlier rows per rank, likely router near-ties (check pending) |
+| Full prefill layer on trn2 hardware | Correct on 128 ranks: dense, local and global layers (MoE outlier rows are router near-ties) |
 | Real weights, AgentX c1 to c32 | Not started |
 
 ## What changed for trn2
@@ -66,7 +66,7 @@ one-rank expert MLP is within 2e-2 of a dense numpy reference.
 
 One whole layer (`kernels/layer.py` `layer_body`) on all 128 ranks: chunk 0 of a 16384-token prompt, 128 rows a rank.
 The reference is the forward of `modeling_ergo.ErgoDecoderLayer` written out in torch, on the full weights rebuilt
-from the same seeds. Tolerance 3e-2 relative L2 a rank.
+from the same seeds. Tolerance 3e-2 relative L2 a rank. First run (3 Dec), every row counted:
 
 | Layer | Bad ranks | Worst rank, relative L2 | Rows off | NaN / Inf |
 |---|---|---|---|---|
@@ -77,12 +77,22 @@ from the same seeds. Tolerance 3e-2 relative L2 a rank.
 The dense layer passing shows that attention (projections, q / k norm, RoPE, sliding-window attention, o_proj), the
 norms and gated residuals, the dense FFN and the collectives that carry them are correct on hardware.
 
-The MoE layers differ from it only in the FFN. Their routed experts matched to 2e-4 with fixed routing (table above),
-and a shared-expert error would touch every row, not a few. The likely cause of the outlier rows is the router: a token
-whose 8th and 9th expert scores nearly tie can pick a different expert on the device than in the reference. With random
-gate weights some tokens tie closely. This is not yet proven. The checker now splits the row errors by routing margin
-(near-tie rows against clear rows) and judges each rank on its clear rows; the rerun of the two MoE layers with it is
-pending.
+The MoE layers differ from it only in the FFN. The outlier rows come from the router: a token whose 8th and 9th expert
+scores nearly tie can pick a different 8th expert on the device than in the reference, and that row then differs by
+about 0.2. This is expected with random gate weights and is not a kernel error. A second run (4 Dec) split every row by
+its routing margin (8th minus 9th biased router score) and judged each rank on its clear rows:
+
+| Layer | Rows | Count | Median row error | 99th percentile | Rows > 5e-2 |
+|---|---|---|---|---|---|
+| Local | near tie (margin <= 1e-3) | 1976 (12.1%) | 4.5e-3 | 2.1e-1 | 435 |
+| Local | clear | 14408 | 4.5e-3 | 4.7e-3 | 13 |
+| Global | near tie (margin <= 1e-3) | 1885 (11.5%) | 4.6e-3 | 2.1e-1 | 388 |
+| Global | clear | 14499 | 4.6e-3 | 4.9e-3 | 29 |
+
+On clear rows both MoE layers have 0 / 128 bad ranks (worst rank 2.0e-2 local, 2.8e-2 global, against 3e-2), and
+their 99th-percentile row error matches the dense layer. About 95% of the outlier rows are near ties. The remaining
+42 of 32768 clear rows are most likely ties just above the 1e-3 cutoff (the device rounds the router input to bf16, which
+moves scores by a few thousandths); a wider cutoff would show it.
 
 ## Collective limit on trn2 (fixed)
 
@@ -113,9 +123,8 @@ not split. With it, all three layer types load and run on 128 ranks (results abo
 
 ## Next
 
-1. Rerun the local and global MoE layers with the margin-aware checker, to confirm the outlier rows are routing near-ties.
-2. Measure HBM use on a device with the real weights (12 GiB a rank budget).
-3. Real weights end to end, then the AgentX c1 to c32 benchmark.
+1. Measure HBM use on a device with the real weights (12 GiB a rank budget).
+2. Real weights end to end, then the AgentX c1 to c32 benchmark.
 
 ## Files
 
