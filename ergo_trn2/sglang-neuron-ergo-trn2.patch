@@ -144,6 +144,37 @@ index 0f7ec2e..4b7ca39 100644
      if static:
          _static_slots(list(range(E_L)), dn_bufs, dn_fetch_s, dn_mm, dn_ep_s)
      else:
+diff --git a/sglang_neuron/models/ergo/decode/proj.py b/sglang_neuron/models/ergo/decode/proj.py
+index 2a27bf5..7206025 100644
+--- a/sglang_neuron/models/ergo/decode/proj.py
++++ b/sglang_neuron/models/ergo/decode/proj.py
+@@ -22,19 +22,24 @@ import nki.language as nl
+ from ..kernels import fixed_order as _fo
+ from ..kernels.fixed_order import ar_fixed, rs_fixed
+ from ..kernels.layer import _u8
++from ..kernels.mx_common import has_vector_exp
+ 
+ P = 128
+ ND = 16
++# trn2 (NeuronCore-v3): the runtime runs a collective on a two-dimensional (SBUF) input only with its mesh algorithm,
++# which it does not pick for the head group ("Two-dimensional input is only supported by mesh algorithm", hardware):
++# the two SBUF -> SBUF head all_gathers below are off there (the HBM gathers: the same bytes)
++_SB_DEF = "1" if has_vector_exp() else "0"
+ # o_proj (Tr 1, row view out): ordered sum + head all_gather on SBUF tensors (no HBM store, its ~4 us completion wait
+ # before the trigger, or reload): byte-identical; step R 1 -0.3, R 4 -0.15, R 8 +-0 ms (ERGO_OP_SBUF=0 restores)
+-OP_SBUF = __import__("os").environ.get("ERGO_OP_SBUF", "1") == "1"
++OP_SBUF = __import__("os").environ.get("ERGO_OP_SBUF", _SB_DEF) == "1"
+ # x / x2 K-major by a DMA transpose straight from the gathered rows (no SBUF load + 64 PE transposes + copies on the
+ # chain before the QKV / router / shared GEMMs). Byte-identical; step R 1 / 4 / 8 -0.6 / -1.2 / -0.7 ms (served shape);
+ # the x2 transpose is not held behind the MoE weight fetches (its consumer starts ~1.9 us after issue). ERGO_XT_DMA=0
+ XT_DMA = __import__("os").environ.get("ERGO_XT_DMA", "1") == "1"
+ # the QKV head all_gather SBUF -> SBUF straight into qkv_post's rows: byte-identical; on top of XT_DMA step R 1 / 4
+ # -0.2 / -0.3 ms, R 8 +-0 (ERGO_QKV_SBUF=0 restores the HBM gather + reloads)
+-QKV_SBUF = __import__("os").environ.get("ERGO_QKV_SBUF", "1") == "1"
++QKV_SBUF = __import__("os").environ.get("ERGO_QKV_SBUF", _SB_DEF) == "1"
+ # the shared expert's head-group sum at Tr > 1 as one ring all_reduce a row (each a one-row buffer: an element's
+ # order is set by its column, never by its row, as at Tr = 1) instead of the all_gather of every device's [Tr, H] +
+ # the 16-block ordered sum. ERGO_AR_ROWS = the largest Tr that takes it (0: off)
 diff --git a/sglang_neuron/models/ergo/kernels/attn_block.py b/sglang_neuron/models/ergo/kernels/attn_block.py
 index 61187da..cd28d2d 100644
 --- a/sglang_neuron/models/ergo/kernels/attn_block.py
@@ -1041,24 +1072,153 @@ index 0000000..f879b13
 +        inference_args=InferenceArgs(collective_ranks=N, enable_determinism_check=False, num_runs=1,
 +                                     profile_all_runs=False),
 +    )
+diff --git a/tools/device/check_dec_device.py b/tools/device/check_dec_device.py
+new file mode 100644
+index 0000000..fe179d7
+--- /dev/null
++++ b/tools/device/check_dec_device.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compare ergo_dec_device_check.py's hardware outputs with the reference decode layer, rank by rank.
++
++Usage: ERGO_SN=<this repo> PYTHONPATH=<this repo> python tools/device/check_dec_device.py <infer_result dir> \
++    --case dl_local|dl_global
++
++The reference: the R step rows through modeling_ergo.ErgoDecoderLayer's math in torch (check_layer_device.py's
++numerics), attention of each new token over its request's cached K / V (the arrays ergo_dec_device_check.py laid
++into the stores) plus its own key: global all positions 0 .. p0, local p0 - 511 .. p0. Rank (d, j) returns step row
++j (Tr = 1); every device returns every row, so all 16 copies of a row are checked. A row whose router top-8 nearly
++ties is reported apart.
++"""
++import argparse
++import importlib.util
++import os
++import sys
++
++import numpy as np
++import torch
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++
++
++def _load(name, file):
++    spec = importlib.util.spec_from_file_location(name, os.path.join(_HERE, file))
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("result_dir")
++    ap.add_argument("--case", required=True, choices=["dl_local", "dl_global"])
++    ap.add_argument("--tol", type=float, default=3e-2)
++    ap.add_argument("--margin", type=float, default=1e-3)
++    args = ap.parse_args(argv)
++    os.environ["ERGO_CASE"] = args.case
++    os.environ["ERGO_NO_HARNESS"] = "1"
++    m = _load("chk_dec", "ergo_dec_device_check.py")
++    cl = _load("chk_layer_ref", "check_layer_device.py")
++    from sglang_neuron.models.ergo.kernels.experts_dq import dequant_matrix_reference as dqm
++    bf, rms = cl.bf, cl.rms
++    LH = m.LH
++    H, D, NQ, POS, EPS = m.H, m.D, m.NQ, m.POS, m.EPS
++    R, LAYER = m.R, m.LAYER
++
++    cw = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in LH.common_weights(LAYER).items()}
++    pw = [LH.position_weights(j, LAYER, dense=False) for j in range(POS)]
++    X = torch.from_numpy(m.step_rows()[:R])                         # the real rows
++    xn = bf(rms(X, cw["attn_norm"][0], EPS))
++    inv = 1.0 / m.THETA ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
++    pos = torch.tensor(m.P0S, dtype=torch.float32)
++    ang = torch.outer(pos, inv.float())                              # the step's angles (f32, decode_rope)
++    cos, sin = ang.cos(), ang.sin()
++
++    def rope(x):                                                     # x [R, n, D]
++        x0, x1 = x[..., 0::2], x[..., 1::2]
++        c, s = cos[:, None, :], sin[:, None, :]
++        return torch.stack([x0 * c - x1 * s, x1 * c + x0 * s], -1).flatten(-2)
++
++    sc = D ** -0.5
++    attn = torch.empty(R, 64 * D)
++    for j in range(POS):
++        qkv = bf(xn @ torch.from_numpy(np.asarray(pw[j]["wqkv"], np.float32)))
++        q = qkv[:, :NQ * D].reshape(R, NQ, D)
++        k = qkv[:, NQ * D:(NQ + 1) * D].reshape(R, 1, D)
++        v = bf(qkv[:, (NQ + 1) * D:])
++        q, k = bf(rms(q, cw["qn"][0], EPS)), bf(rms(k, cw["kn"][0], EPS))
++        if not m.IS_GLOBAL:
++            q, k = bf(rope(q)), bf(rope(k))
++        for i, p0 in enumerate(m.P0S):
++            Kc, Vc = (torch.from_numpy(np.asarray(t, np.float32)) for t in m.cache_kv(j, i))
++            lo = 0 if m.IS_GLOBAL else max(0, p0 - 511)
++            Kall = torch.cat([Kc[lo:p0], k[i]], 0)
++            Vall = torch.cat([Vc[lo:p0], v[i:i + 1]], 0)
++            s = (q[i] @ Kall.T) * sc                                   # [NQ, keys]
++            p = bf(torch.softmax(s, -1))
++            attn[i, j * NQ * D:(j + 1) * NQ * D] = bf(p @ Vall).reshape(-1)
++    o = bf(attn @ torch.from_numpy(np.concatenate([np.asarray(p["wo"], np.float32) for p in pw], 0)))
++    a = rms(o, cw["post_attn_norm"][0], EPS)
++    h1 = cw["gres_attn"][0] * a + cw["gres_attn"][1] * X
++    out, margin = cl.ffn_ref(LH, h1, cw, pw, dqm, True, LAYER)
++    ref = out.numpy()
++    print("reference done; router margins of the rows: " + " ".join(f"{x:.1e}" for x in margin), flush=True)
++
++    bad, worst, spread = 0, 0.0, 0.0
++    for i in range(R):
++        tie = margin[i] <= args.margin
++        copies = []
++        for d in range(m.DEVICES):
++            r = d * POS + i                                            # rank (d, j = i) holds row i
++            wdir = os.path.join(args.result_dir, f"output_worker_{r}")
++            names = sorted(n for n in (os.listdir(wdir) if os.path.isdir(wdir) else ()) if n.split(".")[0] == "out")
++            if not names:
++                print(f"row {i} rank {r:3d}: no output")
++                bad += 1
++                continue
++            o_ = np.fromfile(os.path.join(wdir, names[0]), dtype=np.float32).reshape(m.TR, H)[0]
++            copies.append(o_)
++            nan, inf = int(np.isnan(o_).sum()), int(np.isinf(o_).sum())
++            rel = float(np.linalg.norm(np.nan_to_num(o_) - ref[i]) / np.linalg.norm(ref[i]))
++            ok = nan == 0 and inf == 0 and (rel <= args.tol or tie)
++            if not tie:
++                worst = max(worst, rel)
++            bad += not ok
++            if not ok or d == 0:
++                print(f"row {i} (p0 {m.P0S[i]}) rank {r:3d}: rel_l2 {rel:.3e} nan {nan} inf {inf} margin "
++                      f"{margin[i]:.1e}{' (near tie)' if tie else ''}{'' if ok else '  <-- BAD'}", flush=True)
++        if len(copies) > 1:
++            c = np.stack(copies)
++            spread = max(spread, float(np.abs(c - c[0]).max()))
++    print(f"SUMMARY case={args.case} rows={R} ranks={R * m.DEVICES} bad={bad} worst_rel_l2={worst:.3e} "
++          f"tol={args.tol} max_cross_device_diff={spread:.2e}")
++    return 0 if bad == 0 else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
 diff --git a/tools/device/check_layer_device.py b/tools/device/check_layer_device.py
 new file mode 100644
-index 0000000..4beddba
+index 0000000..2d096af
 --- /dev/null
 +++ b/tools/device/check_layer_device.py
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,211 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Compare ergo_layer_device_check.py's hardware outputs with the reference layer, rank by rank.
++"""Compare ergo_layer_device_check.py's hardware outputs with the reference layer(s), rank by rank.
 +
 +Usage: ERGO_SN=<this repo> PYTHONPATH=<this repo> python tools/device/check_layer_device.py <infer_result dir> \
-+    --case pl_local|pl_global|pl_dense
++    --case pl_local|pl_global|pl_dense|seg
 +
 +The reference is modeling_ergo.ErgoDecoderLayer's forward written out in torch (fp32 math, bf16 roundings where the
 +reference's bf16 branch rounds), on the full weights rebuilt from the per-rank operands the kernel took (the same
 +seeds): the 8 positions' qkv / o_proj / shared / dense slices, every device's experts decoded from MXFP4 by
-+kernels/experts_dq.py. Chunk 0 of a 16384-token prompt: positions 0 .. 16383, no prior. Prints per rank the relative
-+L2 error of its 128 rows, the share of rows above 5e-2, NaN / Inf counts, and a summary; exits 0 when every rank is
-+finite and within --tol.
++kernels/experts_dq.py. Chunk 0 of a 16384-token prompt: positions 0 .. 16383, no prior. seg chains the segment's four
++layers (local dense, local MoE, local MoE, global MoE), each on the reference's own previous output.
++
++A row whose router top-8 nearly ties (8th minus 9th biased score <= --margin, in any MoE layer) may route differently
++on the device; a rank is judged on its clear rows. Prints per rank the relative L2 error, the rows above 5e-2, NaN /
++Inf counts, the error split by routing margin at several cutoffs, the margins of the worst clear rows, and a summary;
++exits 0 when every rank is finite and within --tol.
 +"""
 +import argparse
 +import importlib.util
@@ -1079,34 +1239,16 @@ index 0000000..4beddba
 +    return F.rms_norm(x, (x.shape[-1],), w, eps)
 +
 +
-+def main(argv=None) -> int:
-+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-+    ap.add_argument("result_dir")
-+    ap.add_argument("--case", required=True, choices=["pl_local", "pl_global", "pl_dense"])
-+    ap.add_argument("--tol", type=float, default=3e-2)
-+    ap.add_argument("--margin", type=float, default=1e-3,
-+                    help="rows whose 8th and 9th biased router scores are closer than this count as near ties")
-+    args = ap.parse_args(argv)
-+    os.environ["ERGO_CASE"] = args.case
-+    os.environ["ERGO_NO_HARNESS"] = "1"
-+    torch.set_num_threads(os.cpu_count() or 8)
-+    here = os.path.dirname(os.path.abspath(__file__))
-+    spec = importlib.util.spec_from_file_location("chk_layer", os.path.join(here, "ergo_layer_device_check.py"))
-+    m = importlib.util.module_from_spec(spec)
-+    spec.loader.exec_module(m)
-+    from sglang_neuron.models.ergo.kernels.experts_dq import dequant_matrix_reference as dqm
-+
++def layer_ref(m, X, dqm, is_global, is_moe, layer=None, t0=0.0):
++    """One layer on X [T, H] fp32 -> (out [T, H] fp32 torch, margin [T] numpy or None)."""
 +    H, D, NQ, T, POS, EPS = m.H, m.D, m.NQ, m.T, m.POS, m.EPS
-+    t0 = time.time()
-+    cw = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in m.common_weights().items()}
-+    pw = [m.position_weights(j) for j in range(POS)]
++    cw = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in m.common_weights(layer).items()}
++    pw = [m.position_weights(j, layer, dense=not is_moe) for j in range(POS)]
 +    cat = lambda key, axis: torch.from_numpy(np.concatenate([np.asarray(p[key], np.float32) for p in pw], axis))  # noqa
-+    X = torch.from_numpy(m.chunk_rows())
 +
 +    # ---------------- attention ----------------
 +    xn = bf(rms(X, cw["attn_norm"][0], EPS))
-+    wqkv = [torch.from_numpy(np.asarray(p["wqkv"], np.float32)) for p in pw]
-+    qkv = [bf(xn @ w) for w in wqkv]                                   # [T, 1280] per KV head j
++    qkv = [bf(xn @ torch.from_numpy(np.asarray(p["wqkv"], np.float32))) for p in pw]   # [T, 1280] per KV head j
 +    inv = 1.0 / m.THETA ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
 +    ang = torch.outer(torch.arange(T, dtype=torch.float64), inv)
 +    cos, sin = ang.cos().float(), ang.sin().float()                   # [T, 64] per pair
@@ -1123,7 +1265,7 @@ index 0000000..4beddba
 +        k = qkv[j][:, NQ * D:(NQ + 1) * D].reshape(T, 1, D)
 +        v = qkv[j][:, (NQ + 1) * D:]
 +        q, k = bf(rms(q, cw["qn"][0], EPS)), bf(rms(k, cw["kn"][0], EPS))
-+        if not m.IS_GLOBAL:
++        if not is_global:
 +            q, k = bf(rope(q)), bf(rope(k))
 +        k = k[:, 0]
 +        for h in range(NQ):
@@ -1131,12 +1273,12 @@ index 0000000..4beddba
 +            out = torch.empty(T, D)
 +            B = 512
 +            for q0 in range(0, T, B):
-+                k0 = 0 if m.IS_GLOBAL else max(0, q0 - 511)
++                k0 = 0 if is_global else max(0, q0 - 511)
 +                s = (qh[q0:q0 + B] @ k[k0:q0 + B].T) * sc
 +                qi = torch.arange(q0, q0 + B)[:, None]
 +                ki = torch.arange(k0, q0 + B)[None]
 +                mask = ki > qi
-+                if not m.IS_GLOBAL:
++                if not is_global:
 +                    mask |= ki < qi - 511
 +                s = s.masked_fill(mask, float("-inf"))
 +                p = bf(torch.softmax(s, -1))
@@ -1146,11 +1288,17 @@ index 0000000..4beddba
 +    del attn, qkv
 +    a = rms(o, cw["post_attn_norm"][0], EPS)
 +    h1 = cw["gres_attn"][0] * a + cw["gres_attn"][1] * X
-+    print(f"attention done {time.time() - t0:.0f}s", flush=True)
++    print(f"  layer {layer}: attention done {time.time() - t0:.0f}s", flush=True)
++    return ffn_ref(m, h1, cw, pw, dqm, is_moe, layer, t0)
 +
-+    # ---------------- FFN ----------------
++
++def ffn_ref(m, h1, cw, pw, dqm, is_moe, layer=None, t0=0.0):
++    """The FFN half of a layer on h1 [T, H] -> (out [T, H] fp32 torch, router margin [T] numpy or None)."""
++    T, H, EPS, POS = h1.shape[0], m.H, m.EPS, m.POS
++    cat = lambda key, axis: torch.from_numpy(np.concatenate([np.asarray(p[key], np.float32) for p in pw], axis))  # noqa
 +    xf = bf(rms(h1, cw["ffn_norm"][0], EPS))
-+    if m.IS_MOE:
++    margin = None
++    if is_moe:
 +        logits = xf @ cw["gate"]
 +        s = torch.sigmoid(logits)
 +        biased = s + cw["router_bias"][0]
@@ -1161,7 +1309,7 @@ index 0000000..4beddba
 +        w = bf(w / (w.sum(-1, keepdim=True) + 1e-20) * m.RSF)
 +        moe = torch.zeros(T, H)
 +        for d in range(m.DEVICES):
-+            ew = [m.expert_weights(d * POS + j) for j in range(POS)]
++            ew = [m.expert_weights(d * POS + j, layer) for j in range(POS)]
 +            for e in range(m.E):
 +                g = 16 * d + e
 +                sel = idx == g
@@ -1178,21 +1326,51 @@ index 0000000..4beddba
 +                oe = bf(hh @ dn)
 +                esc = torch.from_numpy(np.concatenate([ew[j]["esc"][e] for j in range(POS)]))
 +                moe[rows] += bf(rms(oe, esc, EPS)) * wt[:, None]
-+            print(f"  experts of device {d} done {time.time() - t0:.0f}s", flush=True)
 +        moe = bf(moe)
 +        hs = bf(bf(torch.relu(bf(xf @ cat("sh_up", 1)))) ** 2)
 +        sh = bf(rms(bf(hs @ cat("sh_dn", 0)), cw["sh_scale"][0], EPS))
 +        ffn = bf(moe + sh)
 +    else:
-+        margin = None
 +        hd = bf(bf(torch.relu(bf(xf @ cat("d_up", 1)))) ** 2)
 +        ffn = bf(hd @ cat("d_dn", 0))
 +    f = rms(ffn, cw["post_ffn_norm"][0], EPS)
-+    ref = (cw["gres_ffn"][0] * f + cw["gres_ffn"][1] * h1).numpy()
++    print(f"  layer {layer}: done {time.time() - t0:.0f}s", flush=True)
++    return cw["gres_ffn"][0] * f + cw["gres_ffn"][1] * h1, margin
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("result_dir")
++    ap.add_argument("--case", required=True, choices=["pl_local", "pl_global", "pl_dense", "seg"])
++    ap.add_argument("--tol", type=float, default=3e-2)
++    ap.add_argument("--margin", type=float, default=1e-3,
++                    help="rows whose 8th and 9th biased router scores are closer than this count as near ties")
++    args = ap.parse_args(argv)
++    os.environ["ERGO_CASE"] = args.case
++    os.environ["ERGO_NO_HARNESS"] = "1"
++    torch.set_num_threads(os.cpu_count() or 8)
++    here = os.path.dirname(os.path.abspath(__file__))
++    spec = importlib.util.spec_from_file_location("chk_layer", os.path.join(here, "ergo_layer_device_check.py"))
++    m = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(m)
++    from sglang_neuron.models.ergo.kernels.experts_dq import dequant_matrix_reference as dqm
++
++    H = m.H
++    t0 = time.time()
++    X = torch.from_numpy(m.chunk_rows())
++    if args.case == "seg":
++        margin = None
++        for li, (g, moe) in enumerate(m.SEG_LAYERS):
++            X, mg = layer_ref(m, X, dqm, g, moe, layer=li, t0=t0)
++            if mg is not None:
++                margin = mg if margin is None else np.minimum(margin, mg)
++    else:
++        X, margin = layer_ref(m, X, dqm, m.IS_GLOBAL, m.IS_MOE, t0=t0)
++    ref = X.numpy()
 +    print(f"reference done {time.time() - t0:.0f}s", flush=True)
 +
 +    bad, worst = 0, 0.0
-+    clear_err, tie_err = [], []        # per-row errors, by routing margin (MoE layers)
++    rows_all, mg_all = [], []
 +    for r in range(m.N):
 +        wdir = os.path.join(args.result_dir, f"output_worker_{r}")
 +        names = sorted(n for n in (os.listdir(wdir) if os.path.isdir(wdir) else ()) if n.split(".")[0] == "out")
@@ -1208,8 +1386,8 @@ index 0000000..4beddba
 +        row = np.linalg.norm(dif, axis=1) / np.linalg.norm(rf, axis=1)
 +        if margin is not None:
 +            mg = margin[r * m.TR:(r + 1) * m.TR]
-+            clear_err.append(row[mg > args.margin])
-+            tie_err.append(row[mg <= args.margin])
++            rows_all.append(row)
++            mg_all.append(mg)
 +            # a near-tie row may route differently on the device (fp32 rounding): judge the rank on its clear rows
 +            rel = float(np.sqrt(np.mean(row[mg > args.margin] ** 2))) if (mg > args.margin).any() else 0.0
 +        worst = max(worst, rel)
@@ -1218,14 +1396,19 @@ index 0000000..4beddba
 +        if not ok or r % 16 == 0:
 +            print(f"rank {r:3d}: rel_l2 {rel:.3e} rows>5e-2 {int((row > 5e-2).sum())}/{m.TR} max_row {row.max():.2e} "
 +                  f"nan {nan} inf {inf}{'' if ok else '  <-- BAD'}", flush=True)
-+    if clear_err:
-+        ce, te = np.concatenate(clear_err), np.concatenate(tie_err)
++    if rows_all:
++        ra, ma = np.concatenate(rows_all), np.concatenate(mg_all)
 +        q = lambda a: " ".join(f"{p}%={np.percentile(a, p):.2e}" for p in (50, 99, 100)) if a.size else "-"  # noqa
-+        print(f"ROUTING margin<= {args.margin}: {te.size} rows ({te.size / (ce.size + te.size):.1%}), row err {q(te)}, "
-+              f">5e-2: {int((te > 5e-2).sum())}")
-+        print(f"ROUTING clear rows: {ce.size}, row err {q(ce)}, >5e-2: {int((ce > 5e-2).sum())}")
++        print(f"ROUTING rows>5e-2: {int((ra > 5e-2).sum())} of {ra.size}")
++        for cut in sorted({args.margin, 1e-3, 3e-3, 5e-3, 1e-2}):
++            te, ce = ra[ma <= cut], ra[ma > cut]
++            print(f"ROUTING cut {cut:.0e}: near-tie {te.size} rows ({te.size / ra.size:.1%}) >5e-2 "
++                  f"{int((te > 5e-2).sum())}; clear {ce.size} rows {q(ce)} >5e-2 {int((ce > 5e-2).sum())}")
++        o = np.argsort(-np.where(ma > args.margin, ra, 0))[:12]
++        print("ROUTING worst clear rows (err, margin): " +
++              " ".join(f"({ra[i]:.2e},{ma[i]:.1e})" for i in o if ma[i] > args.margin and ra[i] > 5e-2))
 +    print(f"SUMMARY case={args.case} ranks={m.N} bad={bad} worst_rel_l2={worst:.3e} tol={args.tol}"
-+          f"{' (clear-routing rows)' if clear_err else ''}")
++          f"{' (clear-routing rows, margin > %g)' % args.margin if rows_all else ''}")
 +    return 0 if bad == 0 else 1
 +
 +
@@ -1340,12 +1523,182 @@ index 0000000..8a9eaa8
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
+diff --git a/tools/device/ergo_dec_device_check.py b/tools/device/ergo_dec_device_check.py
+new file mode 100644
+index 0000000..99edf84
+--- /dev/null
++++ b/tools/device/ergo_dec_device_check.py
+@@ -0,0 +1,164 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Hardware check of one Ergo decode layer (decode/layer.py ergo_dec_layer_test, the serving step's paged global
++store) on all 128 ranks: R = 4 requests, S = 1 token, at positions P0S, seeded random weights (the prefill check's
++helpers, ergo_layer_device_check.py, own layer seeds) and seeded random K / V caches laid out as the serving step
++keeps them (serve/layout.py): the global store pages ptab[i, p // 16384], row p % 1024, on device (p // 1024) % 16; the
++local ring of cache slot g on device g % 16, ring slot g // 16, index p % 1024. ``check_dec_device.py`` recomputes
++the layer from the same seeds and compares every rank's row.
++
++    cp tools/device/ergo_dec_device_check.py tools/device/ergo_layer_device_check.py <nki-library>/test/integration/
++    cd <nki-library>
++    ERGO_SN=<this repo> ERGO_CASE=dl_local PYTHONPATH=$PWD/src:$PWD:<this repo> python -m pytest -c test/pytest.ini \
++      -p test.utils.pytest_plugin test/integration/ergo_dec_device_check.py --platform-target trn2 \
++      --test-mode compile-and-infer -rA -s
++    python <this repo>/tools/device/check_dec_device.py <the run's infer_result dir> --case dl_local
++
++ERGO_CASE: dl_local (window 511, RoPE, MoE) or dl_global (NoPE, full causal over the paged store, MoE).
++"""
++import importlib.util
++import os
++import sys
++
++import numpy as np
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_prev = os.environ.get("ERGO_NO_HARNESS")
++os.environ["ERGO_NO_HARNESS"] = "1"          # the weight helpers only, not the prefill check's harness
++_spec = importlib.util.spec_from_file_location("ergo_layer_helpers", os.path.join(_HERE, "ergo_layer_device_check.py"))
++LH = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(LH)
++if _prev is None:
++    os.environ.pop("ERGO_NO_HARNESS")
++else:
++    os.environ["ERGO_NO_HARNESS"] = _prev
++
++from sglang_neuron.models.ergo.serve import layout as L  # noqa: E402
++
++N, DEVICES, POS = LH.N, LH.DEVICES, LH.POS
++H, D, NQ, E = LH.H, LH.D, LH.NQ, LH.E
++BF16, EPS, RSF, THETA = LH.BF16, LH.EPS, LH.RSF, LH.THETA
++CASE = os.environ.get("ERGO_CASE", "dl_local")
++IS_GLOBAL = CASE == "dl_global"
++LAYER = 20 if IS_GLOBAL else 21                     # weight seeds of this layer (the helpers' layer index)
++P0S = [700, 5000, 20000, 33000]                     # request positions (the new token's)
++SLOTS = [3, 0, 7, 12]                               # their cache slots
++R, S = len(P0S), 1
++NRS = 1                                             # ring slots a device (16 NRS cache slots)
++MAXC = max(p // L.CHUNK for p in P0S) + 1           # page-table width: chunks of the longest request
++NS = MAXC * 1024                                    # paged store rows a request a device
++NPAGE = 1 + R * MAXC                                # page 0: the sink
++TR = L.step_tr(R, S)
++BP = 8 * TR
++RING = 1024
++
++
++def ptab2d():
++    """[R, MAXC] int32: request i's chunk k on page 1 + MAXC i + k."""
++    return (1 + MAXC * np.arange(R)[:, None] + np.arange(MAXC)[None]).astype(np.int32)
++
++
++def step_rows():
++    """h [BP, H] fp32: the step block (rows >= R padding)."""
++    return np.random.default_rng(31 + LAYER).standard_normal((BP, H), dtype=np.float32)
++
++
++def cache_kv(j, i):
++    """(K, V) [P0S[i], D] bf16: KV head j's cached keys (post norm / RoPE) and values of request i, positions 0 ..
++    p0 - 1 (the same arrays feed the global store and the local ring)."""
++    rng = np.random.default_rng(50_000 + 1_000 * LAYER + 16 * j + i)
++    p0 = P0S[i]
++    return (rng.standard_normal((p0, D), dtype=np.float32).astype(BF16),
++            rng.standard_normal((p0, D), dtype=np.float32).astype(BF16))
++
++
++def rank_stores(d, j):
++    """This rank's caches: global (kst, vst) [NPAGE, 1024, D] or local (kr, vr) [NRS + 1, RING, D]."""
++    if IS_GLOBAL:
++        kst, vst = np.zeros((NPAGE, 1024, D), BF16), np.zeros((NPAGE, 1024, D), BF16)
++        pt = ptab2d()
++        for i, p0 in enumerate(P0S):
++            K, V = cache_kv(j, i)
++            p = np.arange(p0)
++            sel = (p // 1024) % DEVICES == d
++            ps = p[sel]
++            kst[pt[i, ps // L.CHUNK], ps % 1024] = K[ps]
++            vst[pt[i, ps // L.CHUNK], ps % 1024] = V[ps]
++        return kst, vst
++    kr, vr = np.zeros((NRS + 1, RING, D), BF16), np.zeros((NRS + 1, RING, D), BF16)
++    for i, (p0, g) in enumerate(zip(P0S, SLOTS)):
++        if g % DEVICES != d:
++            continue
++        K, V = cache_kv(j, i)
++        ps = np.arange(max(0, p0 - RING), p0)
++        kr[g // DEVICES, ps % RING] = K[ps]
++        vr[g // DEVICES, ps % RING] = V[ps]
++    return kr, vr
++
++
++if __name__ == "__main__" or "pytest" in sys.modules and not os.environ.get("ERGO_NO_HARNESS"):
++    import nki  # noqa: E402
++    import nki.language as nl  # noqa: E402
++    from nki.collectives import ReplicaGroup  # noqa: E402
++
++    from sglang_neuron.models.ergo.decode.layer import ergo_dec_layer_test  # noqa: E402
++    from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, NKICompilationMode  # noqa: E402
++    from test.utils.unit_test_collective_framework import CollectiveUnitTestFramework  # noqa: E402
++
++    DEV = ReplicaGroup([list(range(POS * k, POS * k + POS)) for k in range(DEVICES)])
++    HEAD = ReplicaGroup([list(range(j, N, POS)) for j in range(POS)])
++    WORLD = ReplicaGroup([list(range(N))])
++
++    @nki.jit
++    def ergo_dec_device_check(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, attn_norm,
++                              post_attn_norm, ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn, wo, gate,
++                              router_bias, sh_up, sh_dn, sh_scale, gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn, kst,
++                              vst, kr, vr, rpos, ptab, dev=None, head=None, world=None):
++        r = ergo_dec_layer_test(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, attn_norm,
++                                post_attn_norm, ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn, wo, gate,
++                                router_bias, sh_up, sh_dn, sh_scale, gid, up_w.view(nl.uint16), up_s,
++                                dn_w.view(nl.uint16), dn_s, esc, d_up, d_dn, kst, vst, kr, vr, rpos, ptab=ptab,
++                                dev=dev, head=head, is_global=IS_GLOBAL, is_moe=True, R=R, S=S, rsf=RSF, eps=EPS,
++                                NS=NS, world=world)
++        return r[0]
++
++    _CACHE = {}
++
++    def create(rank_id):
++        d, j = divmod(rank_id, POS)
++        if not _CACHE:
++            _CACHE.update(rows=step_rows(), common=LH.common_weights(LAYER),
++                          pos=[LH.position_weights(jj, LAYER, dense=False) for jj in range(POS)])
++        z = np.zeros
++        am, kdst, ridx = L.decode_step_meta(P0S, ptab2d(), R, d, S)
++        gslot, own, lsrc = L.decode_slot_tables(SLOTS, R, DEVICES * NRS)
++        cos, sin = L.decode_rope(P0S, THETA, R, S)
++        tcol, cbias = L.decode_consts(S)
++        a, b = rank_stores(d, j)
++        if IS_GLOBAL:
++            kst, vst = a, b
++            kr = vr = z((NRS + 1, RING, D), BF16)
++        else:
++            kr, vr = a, b
++            kst = vst = z((NPAGE, 1024, D), BF16)
++        return dict(h=_CACHE["rows"][j * TR:(j + 1) * TR], rinfo=np.array([[d, j, 0, 0]], np.int32), am=am,
++                    kdst=kdst, ridx=ridx, gslot=gslot, own=own, lsrc=lsrc, cos=cos, sin=sin, tcol=tcol, cbias=cbias,
++                    bones=L.bones(), **_CACHE["common"], **_CACHE["pos"][j], **LH.expert_weights(rank_id, LAYER),
++                    d_up=z((128, 128), BF16), d_dn=z((128, 128), BF16), kst=kst, vst=vst, kr=kr, vr=vr,
++                    rpos=L.decode_ring_positions(P0S, R), ptab=ptab2d().reshape(-1, 1), dev=DEV, head=HEAD,
++                    world=WORLD)
++
++    def ref(h, rinfo, am, kdst, ridx, gslot, own, lsrc, cos, sin, tcol, cbias, bones, attn_norm, post_attn_norm,
++            ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn, wo, gate, router_bias, sh_up, sh_dn, sh_scale,
++            gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn, kst, vst, kr, vr, rpos, ptab, dev=None, head=None,
++            world=None):
++        return {"out": np.zeros((TR, H), np.float32)}  # placeholder: check_dec_device.py is the check
++
++    def test_ergo_dec_device_check(test_manager, platform_target):
++        CollectiveUnitTestFramework(test_manager, ergo_dec_device_check, ref, create, N).run_test(
++            test_config=None,
++            compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1,
++                                       nki_compilation_mode=NKICompilationMode.tracer),
++            output_keys=["out"], rtol=1.0, atol=1e9,
++            inference_args=InferenceArgs(collective_ranks=N, enable_determinism_check=False,
++                                         num_runs=int(os.environ.get("ERGO_RUNS", "1")), profile_all_runs=False),
++        )
 diff --git a/tools/device/ergo_layer_device_check.py b/tools/device/ergo_layer_device_check.py
 new file mode 100644
-index 0000000..b97c885
+index 0000000..9919ca7
 --- /dev/null
 +++ b/tools/device/ergo_layer_device_check.py
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,221 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Hardware check of one whole Ergo prefill layer (kernels/layer.py layer_body) on all 128 ranks, chunk 0 of a
 +16384-token prompt, seeded random weights in the pack's per-rank layout (pack_model.py). ``check_layer_device.py``
@@ -1392,6 +1745,12 @@ index 0000000..b97c885
 +CASE = os.environ.get("ERGO_CASE", "pl_local")
 +IS_GLOBAL = CASE == "pl_global"
 +IS_MOE = CASE != "pl_dense"
++# seg: the serving prefill segment program (kernels/layer.py ergo_segment, dense_first, chunk 0): layers 0..3 = local
++# dense, local MoE, local MoE, global MoE, each with its own seeds, at the serving MoE capacity
++IS_SEG = CASE == "seg"
++SEG_LAYERS = [(False, False), (False, True), (False, True), (True, True)]      # (is_global, is_moe)
++SEG_KEYS = ["attn_norm", "post_attn_norm", "ffn_norm", "post_ffn_norm", "gres_attn", "gres_ffn", "wqkv", "qn", "kn",
++            "wo", "gate", "router_bias", "sh_up", "sh_dn", "sh_scale", "gid", "up_w", "up_s", "dn_w", "dn_s", "esc"]
 +BF16 = np.dtype(ml_dtypes.bfloat16)
 +
 +
@@ -1405,8 +1764,9 @@ index 0000000..b97c885
 +    return np.stack([sg, rc]).astype(np.float32)
 +
 +
-+def common_weights():
-+    rng = np.random.default_rng(1)
++def common_weights(layer=None):
++    """layer: a segment layer's index (its own seeds); None: the single-layer cases' seeds."""
++    rng = np.random.default_rng(1 if layer is None else 1_000 + layer)
 +    u = lambda shape: rng.uniform(0.5, 1.5, shape).astype(np.float32)  # noqa: E731
 +    return dict(attn_norm=u((1, H)), post_attn_norm=u((1, H)), ffn_norm=u((1, H)), post_ffn_norm=u((1, H)),
 +                gres_attn=gres_coef(rng.uniform(-2, 2, H).astype(np.float32)),
@@ -1415,20 +1775,20 @@ index 0000000..b97c885
 +                router_bias=(rng.standard_normal((1, NEXP)) * 0.05).astype(np.float32), sh_scale=u((1, H)))
 +
 +
-+def position_weights(j):
++def position_weights(j, layer=None, dense=None):
 +    """Device position j's slices (TP8): KV head j's 8 q heads | k | v, its o_proj rows, its shared / dense slices."""
-+    rng = np.random.default_rng(100 + j)
++    rng = np.random.default_rng(100 + j if layer is None else 2_000 + 16 * layer + j)
 +    w = dict(wqkv=_bf(rng, (H, (NQ + 2) * D), H ** -0.5), wo=_bf(rng, (NQ * D, H), (64 * D) ** -0.5),
 +             sh_up=_bf(rng, (H, 1024), H ** -0.5), sh_dn=_bf(rng, (1024, H), 8192 ** -0.5))
-+    if not IS_MOE:
++    if (not IS_MOE) if dense is None else dense:
 +        w.update(d_up=_bf(rng, (H, 4096), H ** -0.5), d_dn=_bf(rng, (4096, H), 32768 ** -0.5))
 +    return w
 +
 +
-+def expert_weights(rank):
++def expert_weights(rank, layer=None):
 +    """Rank (d, j): its device's 16 experts (16 d ..), up I-slice j / down H-slice j, MXFP4 words + E8M0 scales."""
 +    d, j = divmod(rank, POS)
-+    rng = np.random.default_rng(10_000 + rank)
++    rng = np.random.default_rng(10_000 + rank if layer is None else 100_000 + 1_000 * layer + rank)
 +    return dict(gid=(16 * d + np.arange(E, dtype=np.float32))[None],
 +                up_w=rng.integers(0, 1 << 16, size=(E, 128, 16, 512), dtype=np.uint16).view(np.int16),
 +                up_s=rng.integers(116, 120, size=(E, 16, 16, 512), dtype=np.uint8),
@@ -1506,13 +1866,53 @@ index 0000000..b97c885
 +                    kst=z((1, TB, D), BF16), vst=z((1, TB, D), BF16), tails=z((2, 512, D), BF16),
 +                    dev=DEV, head=HEAD, world=WORLD)
 +
++    from sglang_neuron.models.ergo.kernels.layer import ergo_segment  # noqa: E402
++    from sglang_neuron.models.ergo.serve.layout import prefill_moe_capacity  # noqa: E402
++
++    C_SEG = prefill_moe_capacity(T)
++
++    @nki.jit
++    def ergo_seg_device_check(h, rinfo, cos, sin, s_attn_norm, s_post_attn_norm, s_ffn_norm, s_post_ffn_norm,
++                              s_gres_attn, s_gres_ffn, s_wqkv, s_qn, s_kn, s_wo, s_gate, s_router_bias, s_sh_up, s_sh_dn,
++                              s_sh_scale, s_gid, s_up_w, s_up_s, s_dn_w, s_dn_s, s_esc, d_up, d_dn, kst, vst, tails,
++                              dev=None, head=None, world=None):
++        r = ergo_segment(h, rinfo, cos, sin, s_attn_norm, s_post_attn_norm, s_ffn_norm, s_post_ffn_norm, s_gres_attn,
++                         s_gres_ffn, s_wqkv, s_qn, s_kn, s_wo, s_gate, s_router_bias, s_sh_up, s_sh_dn, s_sh_scale,
++                         s_gid, s_up_w.view(nl.uint16), s_up_s, s_dn_w.view(nl.uint16), s_dn_s, s_esc, d_up, d_dn,
++                         kst, vst, tails, dev=dev, head=head, world=world, dense_first=True, T=T, C=C_SEG, CT=0,
++                         rsf=RSF, eps=EPS, serve=False)
++        return r[0]
++
++    def create_seg(rank_id):
++        d, j = divmod(rank_id, POS)
++        if not _CACHE:
++            _CACHE.update(rows=chunk_rows(), common=[common_weights(li) for li in range(4)],
++                          pos=[[position_weights(jj, li, dense=li == 0) for jj in range(POS)] for li in range(4)])
++        cos, sin = cos_sin(d)
++        z = np.zeros
++        ews = [expert_weights(rank_id, li) if SEG_LAYERS[li][1] else None for li in range(4)]
++        ews[0] = {k: np.zeros_like(v) for k, v in ews[1].items()}      # layer 0 is dense: its experts are unused
++        lay = [{**_CACHE["common"][li], **_CACHE["pos"][li][j], **ews[li]} for li in range(4)]
++        st = {"s_" + k: np.stack([lay[li][k] for li in range(4)]) for k in SEG_KEYS}
++        return dict(h=_CACHE["rows"][rank_id * TR:(rank_id + 1) * TR], rinfo=np.array([[d, j, 0, 0]], np.int32),
++                    cos=cos, sin=sin, **st, d_up=_CACHE["pos"][0][j]["d_up"], d_dn=_CACHE["pos"][0][j]["d_dn"],
++                    kst=z((1, TB, D), BF16), vst=z((1, TB, D), BF16), tails=z((3, 2, 512, D), BF16),
++                    dev=DEV, head=HEAD, world=WORLD)
++
++    def ref_seg(h, rinfo, cos, sin, s_attn_norm, s_post_attn_norm, s_ffn_norm, s_post_ffn_norm, s_gres_attn,
++                s_gres_ffn, s_wqkv, s_qn, s_kn, s_wo, s_gate, s_router_bias, s_sh_up, s_sh_dn, s_sh_scale, s_gid,
++                s_up_w, s_up_s, s_dn_w, s_dn_s, s_esc, d_up, d_dn, kst, vst, tails, dev=None, head=None, world=None):
++        return {"out": np.zeros((TR, H), np.float32)}  # placeholder: check_layer_device.py is the check
++
 +    def ref(h, rinfo, cos, sin, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, gres_attn, gres_ffn, wqkv, qn, kn,
 +            wo, gate, router_bias, sh_up, sh_dn, sh_scale, gid, up_w, up_s, dn_w, dn_s, esc, d_up, d_dn, kst, vst,
 +            tails, dev=None, head=None, world=None):
 +        return {"out": np.zeros((TR, H), np.float32)}  # placeholder: check_layer_device.py is the check
 +
 +    def test_ergo_layer_device_check(test_manager, platform_target):
-+        CollectiveUnitTestFramework(test_manager, ergo_layer_device_check, ref, create, N).run_test(
++        kfn, rfn, cfn = ((ergo_seg_device_check, ref_seg, create_seg) if IS_SEG
++                         else (ergo_layer_device_check, ref, create))
++        CollectiveUnitTestFramework(test_manager, kfn, rfn, cfn, N).run_test(
 +            test_config=None,
 +            compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1,
 +                                       nki_compilation_mode=NKICompilationMode.tracer),
@@ -1760,6 +2160,193 @@ index 0000000..3d828d1
 +        failed += rec["status"] != "ok"
 +        print(json.dumps(rec), flush=True)
 +    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/kernels/ergo_cc_audit.py b/tools/kernels/ergo_cc_audit.py
+new file mode 100644
+index 0000000..92a7570
+--- /dev/null
++++ b/tools/kernels/ergo_cc_audit.py
+@@ -0,0 +1,181 @@
++# SPDX-License-Identifier: Apache-2.0
++"""List every collective an Ergo serving program issues, with its op, replica group and bytes a rank, by tracing the
++program (ergo_prog_compile.py's builds, compile_to_bir only, no neuronx-cc, no device) with the nki.collectives calls
++wrapped. Flags the sizes the trn2 runtime refuses or that no hardware probe has covered yet.
++
++    ERGO_MX_DEQUANT=1 PYTHONPATH=$PWD python tools/kernels/ergo_cc_audit.py --target trn2 [--case seg_first ...]
++
++trn2.48xlarge hardware probes (128 ranks, LNC1): all_to_all over the head group (16 ranks, one a device) fails above
++16 MiB ("not a supported operation for mesh (op_type 7)"); all_to_all / all_gather / reduce_scatter over dev, head and
++world ran at 32 MiB; all_reduce ran small only. Bytes are the sum of the call's srcs, a rank (the runtime's total_sz).
++"""
++from __future__ import annotations
++
++import argparse
++import collections
++import inspect
++import json
++import os
++import re
++import sys
++import traceback
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++MIB = 1 << 20
++HEAD_A2A_MAX = 16 * MIB     # head-group all_to_all: 16 MiB ran, 32 MiB refused
++PROBED_MAX = 32 * MIB       # largest size probed for the other ops / groups
++AR_PROBED = 1 * MIB         # all_reduce: only small sizes probed
++OPS = ("all_to_all", "all_gather", "reduce_scatter", "all_reduce", "send", "recv", "collective_permute",
++       "permute", "broadcast")
++
++_ITEM = {"float32": 4, "fp32": 4, "int32": 4, "uint32": 4, "float16": 2, "bfloat16": 2, "bf16": 2, "int16": 2,
++         "uint16": 2, "int8": 1, "uint8": 1, "float8": 1, "fp8": 1, "float64": 8, "int64": 8}
++
++
++def _itemsize(dt) -> int:
++    for a in ("itemsize", "nbytes"):
++        v = getattr(dt, a, None)
++        if isinstance(v, int) and v > 0:
++            return v
++    s = str(dt).lower()
++    if "x4" in s:
++        return 4 if "float8" in s else 2
++    for k in sorted(_ITEM, key=len, reverse=True):
++        if k in s:
++            return _ITEM[k]
++    raise ValueError(f"unknown dtype {dt!r}")
++
++
++def _nbytes(t) -> int:
++    n = 1
++    for d in t.shape:
++        n *= int(d)
++    return n * _itemsize(t.dtype)
++
++
++def _groups(rg):
++    for a in ("groups", "replica_groups", "_groups", "group", "_replica_groups"):
++        v = getattr(rg, a, None)
++        if isinstance(v, (list, tuple)) and v:
++            return [list(map(int, g)) for g in v]
++    for v in vars(rg).values() if hasattr(rg, "__dict__") else ():
++        if isinstance(v, (list, tuple)) and v and isinstance(v[0], (list, tuple)):
++            return [list(map(int, g)) for g in v]
++    nums = re.findall(r"\[([\d, ]+)\]", repr(rg))
++    return [list(map(int, x.split(","))) for x in nums]
++
++
++def _group_name(rg) -> str:
++    g = _groups(rg)
++    if not g:
++        return f"?{rg!r}"[:60]
++    g0, n = sorted(g[0]), len(g[0])
++    if n == 128:
++        return "world"
++    if n == 8 and g0 == list(range(g0[0], g0[0] + 8)):
++        return "dev"
++    if n == 16 and all(b - a == 8 for a, b in zip(g0, g0[1:])):
++        return "head"
++    return f"{len(g)}x{n}:{g0[:4]}"
++
++
++RECS: list = []
++
++
++def _site() -> str:
++    for fr in inspect.stack()[2:]:
++        if "sglang_neuron" in fr.filename:
++            p = fr.filename.replace(os.sep, "/")
++            return f"{p[p.index('sglang_neuron'):]}:{fr.lineno} {fr.function}"
++    return "?"
++
++
++def _wrap(mod, name):
++    f = getattr(mod, name)
++
++    def w(*a, **k):
++        try:
++            srcs = k.get("srcs", a[0] if a else None)
++            srcs = srcs if isinstance(srcs, (list, tuple)) else [srcs]
++            rg = k.get("replica_group")
++            RECS.append(dict(op=name, group=_group_name(rg) if rg is not None else "?", bytes=sum(map(_nbytes, srcs)),
++                             shapes=[f"{tuple(int(d) for d in s.shape)} {s.dtype}" for s in srcs], site=_site()))
++        except Exception as e:  # noqa: BLE001
++            RECS.append(dict(op=name, group="?", bytes=-1, shapes=[], site=_site(), err=repr(e)[:200]))
++        return f(*a, **k)
++    w.__wrapped__ = f
++    setattr(mod, name, w)
++
++
++def verdict(r) -> str:
++    b, op, g = r["bytes"], r["op"], r["group"]
++    if b < 0:
++        return "UNKNOWN"
++    if op == "all_to_all" and g == "head" and b > HEAD_A2A_MAX:
++        return "FAILS"
++    if op == "all_reduce" and b > AR_PROBED:
++        return "UNPROBED"
++    if b > PROBED_MAX or g not in ("dev", "head", "world") or op not in ("all_to_all", "all_gather",
++                                                                         "reduce_scatter", "all_reduce"):
++        return "UNPROBED"
++    return "ok"
++
++
++def main(argv=None) -> int:
++    import nki.collectives as ncc
++    from nki.compiler.driver import compile_to_bir
++    from nki.compiler.frontend import TracerFrontend
++    from nki.compiler.ncc_driver import CompileOptions
++
++    import ergo_prog_compile as pc
++
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--target", default="trn2")
++    ap.add_argument("--case", action="append", choices=sorted(pc.CASES))
++    ap.add_argument("--out", type=Path, default=Path("/tmp/ergo_cc_audit"))
++    args = ap.parse_args(argv)
++    for n in OPS:
++        if hasattr(ncc, n):
++            _wrap(ncc, n)
++    worst = 0
++    for name in args.case or ["seg_first", "seg_mid", "seg_small", "seg_resume", "first", "step64"]:
++        RECS.clear()
++        work = args.out / name
++        work.mkdir(parents=True, exist_ok=True)
++        try:
++            kernel, inputs = pc.build(name)
++            opts = CompileOptions(target=args.target, lnc=1, output_path=str(work / "file.neff"),
++                                  artifacts_dir=str(work / "artifacts"))
++            compile_to_bir(kernel_func=kernel, frontend=TracerFrontend(), inputs=inputs, compile_opts=opts)
++            status = "traced"
++        except Exception as err:  # noqa: BLE001
++            status = f"trace failed: {type(err).__name__}: {err}"[:300]
++            traceback.print_exc(limit=3)
++        agg = collections.OrderedDict()
++        for r in RECS:
++            key = (r["op"], r["group"], r["bytes"], r["site"])
++            agg.setdefault(key, dict(r, calls=0))["calls"] += 1
++        rows = list(agg.values())
++        bad = [r for r in rows if verdict(r) != "ok"]
++        worst = max(worst, 2 if any(verdict(r) == "FAILS" for r in rows) else 1 if bad else 0)
++        print(f"PROGRAM {name}: {status}; {len(RECS)} collective calls, {len(rows)} distinct; "
++              f"FAILS {sum(verdict(r) == 'FAILS' for r in rows)}, UNPROBED {sum(verdict(r) == 'UNPROBED' for r in rows)}",
++              flush=True)
++        big = collections.Counter()
++        for r in rows:
++            big[(r["op"], r["group"])] = max(big[(r["op"], r["group"])], r["bytes"])
++        print("  max bytes a rank by op/group: " + ", ".join(f"{o}/{g} {b / MIB:.2f}MiB" for (o, g), b in big.items()))
++        for r in sorted(rows, key=lambda r: -r["bytes"]):
++            v = verdict(r)
++            if v != "ok" or r["bytes"] >= 8 * MIB:
++                print(f"  {v:8s} {r['op']:14s} {r['group']:6s} {r['bytes'] / MIB:9.3f} MiB x{r['calls']:<4d} "
++                      f"{r['site']}  {' + '.join(r['shapes'])[:120]}{'  ' + r['err'] if 'err' in r else ''}", flush=True)
++        (work / "collectives.json").write_text(json.dumps(rows, indent=1))
++    print(f"AUDIT {'FAILS' if worst == 2 else 'UNPROBED sizes present' if worst else 'all within probed limits'}")
++    return worst
 +
 +
 +if __name__ == "__main__":

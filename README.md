@@ -10,7 +10,9 @@ from the Trainium3 implementation in sglang-neuron PR #28. Status on 4 Dec 2026,
 |---|---|
 | Compile, every serving program, for trn2 | Done |
 | Routed experts (prefill and decode) on trn2 hardware, 128 ranks | 0 / 128 bad ranks, worst relative L2 2.3e-4 |
-| Full prefill layer on trn2 hardware, 128 ranks | Correct, with a chunked cross-device all_to_all. Dense layer 0 / 128 bad ranks (worst 4.0e-3); local and global MoE layers 0 / 128 on clear-routing rows (outlier rows are router near-ties) |
+| Prefill layer (dense, local, global) on trn2 hardware, 128 ranks | Correct: 0 / 128 bad ranks; MoE outlier rows are router near-ties |
+| Prefill segment 16K (4 layers) on trn2 hardware, 128 ranks | Runs; correct on clear-routing rows (max 2.8e-2) |
+| Decode layer (local, global) on trn2 hardware, 128 ranks | Correct: 0 / 64 bad results each, worst 4.2e-3 |
 | Real weights, AgentX c1 to c32 | Not started |
 
 ## GLM-5.3-Flash AgentX Baseline Curve

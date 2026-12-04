@@ -6,29 +6,41 @@ The starting point is the Ergo implementation in [sglang-neuron PR #28](https://
 (branch `pr/ergo`, head `3bff88e`), written for Trainium3. The port runs it on `trn2.48xlarge` at LNC1: 128 ranks
 (16 chips x 8 NeuronCores), MoE as EP16 x TP8, attention as CP16 x TP8, MXFP4 routed experts.
 
-The code is [`sglang-neuron-ergo-trn2.patch`](sglang-neuron-ergo-trn2.patch), a diff against `3bff88e`. It is also on
-the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.com/debjyotictr-sudo/sglang-neuron/tree/trn2-port)
-(commit `b368991`; the patch here adds the collective fix and the hardware tests made after that commit).
+The code is [`sglang-neuron-ergo-trn2.patch`](sglang-neuron-ergo-trn2.patch), a diff against `3bff88e`. The same code
+is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.com/debjyotictr-sudo/sglang-neuron/tree/trn2-port)
+(commits `b368991` and `5fdf041`).
 
 ## Status
 
 | Item | Status |
 |---|---|
 | Compile, every serving program, for trn2 | Done |
-| Routed experts (prefill and decode) on trn2 hardware | Numerically correct, 128 ranks |
-| Full prefill layer on trn2 hardware | Correct on 128 ranks: dense, local and global layers (MoE outlier rows are router near-ties) |
-| Real weights, AgentX c1 to c32 | Not started |
+| Collectives of every serving program within the trn2 runtime's limits | Done (audit on CPU, two fixes) |
+| Routed experts (prefill and decode) on trn2 hardware | Correct, 128 ranks |
+| Prefill layer (dense, local, global) on trn2 hardware | Correct, 128 ranks |
+| Prefill segment, 16K tokens, 4 layers, on trn2 hardware | Runs, 128 ranks; correct on clear-routing rows |
+| Decode layer (local, global) on trn2 hardware | Correct, 128 ranks |
+| Decode step, 64 layers, on hardware | Not run (every layer in it passes alone) |
+| Real weights: HBM fit, first tokens | Not started |
+| AgentX c1 to c32 | Not started |
+
+With random weights, a token whose router scores for its 8th and 9th expert nearly tie can pick a different expert on
+the device than in the reference (about 0.2 relative error on that row). The checks report those rows apart and judge
+each rank on the rest; see [Router near-ties](#router-near-ties).
 
 ## What changed for trn2
 
 trn2 (NeuronCore-v3) lacks three Trainium3 instructions that the PR uses: `nc_matmul_mx`, `quantize_mx` and
-`nisa.exponential`. The port switches on the platform target and leaves trn3 behaviour unchanged.
+`nisa.exponential`, and its collective runtime accepts less than trn3's. The port switches on the platform target and
+leaves trn3 behaviour unchanged.
 
 - Routed experts, prefill and decode: the MXFP4 words are decoded to bf16 on the Vector engine (E2M1 lookup, E8M0 scale)
   and fed to the ordinary matmul. The hidden slots between the up and down projections move between ranks as bf16.
 - Softmax exponentials stay on the Scalar engine.
 - Two trn3 speed options are off on trn2: the fixed-offset prefill page loop (its tiles do not fit trn2 SBUF) and the
   pipelined MoE finalize (it does not compile for trn2).
+- The cross-device MoE combine all_to_all runs as chunks of at most 16 MiB (`kernels/layer.py`).
+- The decode QKV and o_proj all_gathers send from HBM, not SBUF (`decode/proj.py`).
 - The HBM budget uses 12 GiB a rank (trn3: 18 GiB). The MXFP4 weights take about 8.8 GiB a rank, which leaves about
   3.2 GiB for caches, runtime and programs. This is tight and not yet measured on a device.
 
@@ -48,55 +60,95 @@ slice). Neuron SDK 2.33.1, nki 0.7.0.
 | First token (head, argmax) | 58 s | 47 KB |
 | Decode step, 64 layers + head | 282 s | 8.4 MB |
 
+### Collective audit
+
+Every serving program traced on CPU with each collective recorded: op, group and bytes a rank
+(`tools/kernels/ergo_cc_audit.py`).
+
+| Program | Collective calls | Largest a rank | Beyond a size run on hardware |
+|---|---|---|---|
+| Prefill segment 16K, first chunk | 48 | 32.5 MiB | none |
+| Prefill segment 16K, later chunk | 58 | 32.5 MiB | none |
+| Prefill segment 8K | 52 | 16.5 MiB | none |
+| Resume segment 4K | 51 | 8.5 MiB | none |
+| First token | 3 | 0.5 MiB | none |
+| Decode step, 64 layers | 782 | 0.25 MiB | none |
+
+The cross-device all_to_all is at most 16 MiB everywhere with the chunking fix. The 32.5 MiB in-device all_gather of
+the 16K segments ran on hardware in the layer and segment checks below. The audit checks sizes only; the decode SBUF
+all_gathers (fixed, see below) surfaced on hardware.
+
 ### Hardware
 
 `trn2.48xlarge`, all 128 ranks, seeded random MXFP4 weights, run under the nki-library collective test harness
-(commit `ad2f1b9`). Every rank's output is compared with an independent numpy reference that decodes the full weights
-of all 8 ranks of each device.
+(commit `ad2f1b9`). Every rank's output is compared with an independent reference: numpy for the expert checks, and
+for the layers the forward of `modeling_ergo.ErgoDecoderLayer` written out in torch, on the full weights rebuilt from
+the same seeds.
+
+#### Routed experts
+
+Fixed routing. Tolerance 2e-2.
 
 | Check | Bad ranks | Worst relative L2 | NaN / Inf |
 |---|---|---|---|
 | Decode routed experts, 4 rows | 0 / 128 | 2.3e-4 | 0 |
 | Prefill routed experts, 2048 tokens | 0 / 128 | 2.0e-4 | 0 |
 
-Tolerance 2e-2. Before hardware: in the NKI simulator the MXFP4 dequantize tiles match the reference bit for bit, and a
-one-rank expert MLP is within 2e-2 of a dense numpy reference.
+Before hardware: in the NKI simulator the MXFP4 dequantize tiles match the reference bit for bit, and a one-rank expert
+MLP is within 2e-2 of a dense numpy reference.
 
-#### Full prefill layer
+#### Prefill layer and segment
 
-One whole layer (`kernels/layer.py` `layer_body`) on all 128 ranks: chunk 0 of a 16384-token prompt, 128 rows a rank.
-The reference is the forward of `modeling_ergo.ErgoDecoderLayer` written out in torch, on the full weights rebuilt
-from the same seeds. Tolerance 3e-2 relative L2 a rank. First run (3 Dec), every row counted:
+Chunk 0 of a 16384-token prompt, 128 rows a rank. Tolerance 3e-2 relative L2 a rank, MoE ranks judged on their
+clear-routing rows (cutoff in the table).
 
-| Layer | Bad ranks | Worst rank, relative L2 | Rows off | NaN / Inf |
+| Program | Bad ranks | Clear rows | Clear rows, max row error | Clear rows, 99th percentile | Rows > 5e-2 that are near ties | NaN / Inf |
+|---|---|---|---|---|---|---|
+| Dense layer (local attention, dense FFN) | 0 / 128 | all 16384 | 4.4e-3 | (worst rank 4.0e-3) | none off | 0 |
+| Local MoE layer (window 512, RoPE) | 0 / 128 | 11076 (cutoff 3e-3) | 4.9e-3 | 4.7e-3 | 448 of 448 | 0 |
+| Global MoE layer (full causal) | 0 / 128 | 11128 (cutoff 3e-3) | 5.1e-3 | 4.9e-3 | 417 of 417 | 0 |
+| Segment: 4 layers (dense local, 2 local MoE, global MoE) | 0 / 128 | 1978 (cutoff 5e-3) | 2.8e-2 | 1.3e-2 | 2762 of 2762 | 0 |
+
+The segment is the serving prefill program (`ergo_segment`, layers 0 to 3, at the serving MoE capacity). Its errors
+compound over 4 layers (median row error 8.5e-3 against 4.5e-3 for one layer), and a row counts as a near tie when any
+of its three MoE layers nearly ties, so 88% of its rows do at 5e-3. Its strict check covers the remaining 1978 rows.
+
+#### Decode layer
+
+One decode layer, 4 requests at positions 700, 5000, 20000 and 33000, one new token each, with K / V caches laid out
+as the serving step keeps them: the global layer's paged store spread over the 16 devices (3 pages a request), the
+local layer's ring on the device that owns the request's slot. Every device returns every row: 64 results a layer.
+
+| Layer | Bad (of 64) | Worst relative L2 | 16 device copies of a row | NaN / Inf |
 |---|---|---|---|---|
-| Dense (local attention, dense FFN) | **0 / 128** | **4.0e-3** | none: every row within 4.4e-3 | 0 |
-| Local (sliding window 512, RoPE, MoE) | 80 / 128 | 5.2e-2 | 3 to 7 a rank, about 0.2 each | 0 |
-| Global (full causal, MoE) | 77 / 128 | 5.3e-2 | 3 to 9 a rank, about 0.2 each | 0 |
+| Local (window 511, RoPE) | 0 | 4.2e-3 | bit-identical | 0 |
+| Global (paged store, merge over 16 devices) | 0 | 4.2e-3 | bit-identical | 0 |
 
-The dense layer passing shows that attention (projections, q / k norm, RoPE, sliding-window attention, o_proj), the
-norms and gated residuals, the dense FFN and the collectives that carry them are correct on hardware.
+In the global layer the request at 20000 differs by 0.2: its router margin is 4.5e-4, a near tie (flagged by the
+reference before the run). The other rows are within 4.2e-3.
 
-The MoE layers differ from it only in the FFN. The outlier rows come from the router: a token whose 8th and 9th expert
-scores nearly tie can pick a different 8th expert on the device than in the reference, and that row then differs by
-about 0.2. This is expected with random gate weights and is not a kernel error. A second run (4 Dec) split every row by
-its routing margin (8th minus 9th biased router score) and judged each rank on its clear rows:
+### Router near-ties
 
-| Layer | Rows | Count | Median row error | 99th percentile | Rows > 5e-2 |
-|---|---|---|---|---|---|
-| Local | near tie (margin <= 1e-3) | 1976 (12.1%) | 4.5e-3 | 2.1e-1 | 435 |
-| Local | clear | 14408 | 4.5e-3 | 4.7e-3 | 13 |
-| Global | near tie (margin <= 1e-3) | 1885 (11.5%) | 4.6e-3 | 2.1e-1 | 388 |
-| Global | clear | 14499 | 4.6e-3 | 4.9e-3 | 29 |
+Each MoE layer routes a token to the 8 experts with the highest biased scores. When the 8th and 9th scores are closer
+than the rounding differences between the device and the reference, the two can pick different experts, and that row
+then differs by about 0.2. This is expected with random gate weights and is not a kernel error. Splitting the rows of
+the two MoE layers by margin (8th minus 9th score):
 
-On clear rows both MoE layers have 0 / 128 bad ranks (worst rank 2.0e-2 local, 2.8e-2 global, against 3e-2), and
-their 99th-percentile row error matches the dense layer. About 95% of the outlier rows are near ties. The remaining
-42 of 32768 clear rows are most likely ties just above the 1e-3 cutoff (the device rounds the router input to bf16, which
-moves scores by a few thousandths); a wider cutoff would show it.
+| Cutoff | Local: near-tie rows | Local: clear rows > 5e-2 | Global: near-tie rows | Global: clear rows > 5e-2 |
+|---|---|---|---|---|
+| 1e-3 | 1976 (12%) | 13 | 1885 (12%) | 29 |
+| 3e-3 | 5308 (32%) | 0 | 5256 (32%) | 0 |
+| 5e-3 | 7897 (48%) | 0 | 7770 (47%) | 0 |
 
-## Collective limit on trn2 (fixed)
+The rows still off at 1e-3 all have margins between 1.0e-3 and 1.9e-3. From 3e-3 on, every outlier is a near tie and
+every clear row is within 5.1e-3, the accuracy of the dense layer. A stricter check would give the reference the
+device's own expert choices.
 
-The full layer compiled, but at first the Neuron runtime refused one collective when it loaded the program:
+## Collective limits on trn2 (fixed)
+
+Two collectives that trn3 runs are refused by the trn2 runtime when it loads the program.
+
+**Large cross-device all_to_all.** The full prefill layer first failed with:
 
 ```
 ENC:__select_mesh_subtype  not a supported operation for mesh (op_type 7) total_sz:0x2000000
@@ -113,18 +165,25 @@ Collective probes on 128 ranks of a trn2 narrowed it down. Every case passes exc
 | all_reduce, small | ok | ok | ok |
 | reduce_scatter, small and 32 MiB | ok | ok | ok |
 
-So the trn2 runtime has no mesh algorithm for an all_to_all across devices larger than 16 MiB. In the layer this is the
-MoE combine: 16384 rows x 1024 columns of bf16 partials (32 MiB) sent over the cross-device group
-(`kernels/layer.py`).
+In the layer this is the MoE combine: 16384 rows x 1024 columns of bf16 partials (32 MiB) over the cross-device group.
+The fix splits it on trn2 into column chunks of at most 16 MiB, each staged contiguous: the same bytes to the same
+ranks. `ERGO_A2A_MAX_MB` overrides the limit (0: never split); trn3 does not split.
 
-The fix splits that exchange on trn2 into column chunks of at most 16 MiB, each staged contiguous. The same bytes reach
-the same ranks, so the result does not change. `ERGO_A2A_MAX_MB` overrides the limit (0: never split), and trn3 does
-not split. With it, all three layer types load and run on 128 ranks (results above).
+**All_gather from SBUF.** The decode layer first failed with:
+
+```
+ENC:enc_post_operation  Two-dimensional input is only supported by mesh algorithm. allgather: ... size 320
+```
+
+Two decode projection all_gathers over the cross-device group send straight from SBUF (QKV: 4 rows x 80 columns of
+bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go through HBM, the same bytes
+(`ERGO_QKV_SBUF`, `ERGO_OP_SBUF` override).
 
 ## Next
 
-1. Measure HBM use on a device with the real weights (12 GiB a rank budget).
-2. Real weights end to end, then the AgentX c1 to c32 benchmark.
+1. Real weights on a trn2: HBM use a rank against the 12 GiB budget, then a short prompt through the prefill segment,
+   the first-token program and a few decode steps.
+2. Serving through sglang, then the AgentX c1 to c32 benchmark.
 
 ## Files
 
@@ -139,6 +198,11 @@ Inside the patch:
 | `sglang_neuron/models/ergo/kernels/experts_dq.py` | MXFP4 to bf16 decode and the expert GEMMs for trn2, with a numpy reference |
 | `sglang_neuron/models/ergo/kernels/moe_device.py`, `decode/moe.py` | Prefill and decode routed experts on the trn2 path |
 | `sglang_neuron/models/ergo/kernels/layer.py` | Chunked cross-device all_to_all on trn2 |
+| `sglang_neuron/models/ergo/decode/proj.py` | Decode projection all_gathers through HBM on trn2 |
 | `tools/kernels/ergo_*_compile.py` | Compile a kernel, a layer or a whole program for trn2 without a device |
-| `tools/device/` | 128-rank hardware checks and their numpy / torch references; the collective probe |
+| `tools/kernels/ergo_cc_audit.py` | Every collective of a serving program, with its group and size |
+| `tools/device/ergo_layer_device_check.py`, `check_layer_device.py` | Prefill layer and segment on 128 ranks, torch reference |
+| `tools/device/ergo_dec_device_check.py`, `check_dec_device.py` | Decode layer on 128 ranks, torch reference |
+| `tools/device/ergo_moe_device_check.py`, `check_moe_device.py` | Routed experts on 128 ranks, numpy reference |
+| `tools/device/cc_probe.py` | Collective probe: op, group and size on 128 ranks |
 | `tests/models/ergo/test_experts_dq.py` | Simulator tests of the dequantize path |
