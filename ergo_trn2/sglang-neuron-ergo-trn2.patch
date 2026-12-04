@@ -1043,10 +1043,10 @@ index 0000000..f879b13
 +    )
 diff --git a/tools/device/check_layer_device.py b/tools/device/check_layer_device.py
 new file mode 100644
-index 0000000..9045935
+index 0000000..4beddba
 --- /dev/null
 +++ b/tools/device/check_layer_device.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,184 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Compare ergo_layer_device_check.py's hardware outputs with the reference layer, rank by rank.
 +
@@ -1084,6 +1084,8 @@ index 0000000..9045935
 +    ap.add_argument("result_dir")
 +    ap.add_argument("--case", required=True, choices=["pl_local", "pl_global", "pl_dense"])
 +    ap.add_argument("--tol", type=float, default=3e-2)
++    ap.add_argument("--margin", type=float, default=1e-3,
++                    help="rows whose 8th and 9th biased router scores are closer than this count as near ties")
 +    args = ap.parse_args(argv)
 +    os.environ["ERGO_CASE"] = args.case
 +    os.environ["ERGO_NO_HARNESS"] = "1"
@@ -1151,7 +1153,10 @@ index 0000000..9045935
 +    if m.IS_MOE:
 +        logits = xf @ cw["gate"]
 +        s = torch.sigmoid(logits)
-+        idx = (s + cw["router_bias"][0]).topk(m.TOPK, dim=-1).indices
++        biased = s + cw["router_bias"][0]
++        top9 = biased.topk(m.TOPK + 1, dim=-1).values
++        margin = (top9[:, m.TOPK - 1] - top9[:, m.TOPK]).numpy()      # 8th - 9th choice: a near tie can flip
++        idx = biased.topk(m.TOPK, dim=-1).indices
 +        w = s.gather(1, idx)
 +        w = bf(w / (w.sum(-1, keepdim=True) + 1e-20) * m.RSF)
 +        moe = torch.zeros(T, H)
@@ -1179,6 +1184,7 @@ index 0000000..9045935
 +        sh = bf(rms(bf(hs @ cat("sh_dn", 0)), cw["sh_scale"][0], EPS))
 +        ffn = bf(moe + sh)
 +    else:
++        margin = None
 +        hd = bf(bf(torch.relu(bf(xf @ cat("d_up", 1)))) ** 2)
 +        ffn = bf(hd @ cat("d_dn", 0))
 +    f = rms(ffn, cw["post_ffn_norm"][0], EPS)
@@ -1186,6 +1192,7 @@ index 0000000..9045935
 +    print(f"reference done {time.time() - t0:.0f}s", flush=True)
 +
 +    bad, worst = 0, 0.0
++    clear_err, tie_err = [], []        # per-row errors, by routing margin (MoE layers)
 +    for r in range(m.N):
 +        wdir = os.path.join(args.result_dir, f"output_worker_{r}")
 +        names = sorted(n for n in (os.listdir(wdir) if os.path.isdir(wdir) else ()) if n.split(".")[0] == "out")
@@ -1199,13 +1206,26 @@ index 0000000..9045935
 +        dif = np.nan_to_num(o_) - rf
 +        rel = float(np.linalg.norm(dif) / np.linalg.norm(rf))
 +        row = np.linalg.norm(dif, axis=1) / np.linalg.norm(rf, axis=1)
++        if margin is not None:
++            mg = margin[r * m.TR:(r + 1) * m.TR]
++            clear_err.append(row[mg > args.margin])
++            tie_err.append(row[mg <= args.margin])
++            # a near-tie row may route differently on the device (fp32 rounding): judge the rank on its clear rows
++            rel = float(np.sqrt(np.mean(row[mg > args.margin] ** 2))) if (mg > args.margin).any() else 0.0
 +        worst = max(worst, rel)
 +        ok = nan == 0 and inf == 0 and rel <= args.tol
 +        bad += not ok
 +        if not ok or r % 16 == 0:
 +            print(f"rank {r:3d}: rel_l2 {rel:.3e} rows>5e-2 {int((row > 5e-2).sum())}/{m.TR} max_row {row.max():.2e} "
 +                  f"nan {nan} inf {inf}{'' if ok else '  <-- BAD'}", flush=True)
-+    print(f"SUMMARY case={args.case} ranks={m.N} bad={bad} worst_rel_l2={worst:.3e} tol={args.tol}")
++    if clear_err:
++        ce, te = np.concatenate(clear_err), np.concatenate(tie_err)
++        q = lambda a: " ".join(f"{p}%={np.percentile(a, p):.2e}" for p in (50, 99, 100)) if a.size else "-"  # noqa
++        print(f"ROUTING margin<= {args.margin}: {te.size} rows ({te.size / (ce.size + te.size):.1%}), row err {q(te)}, "
++              f">5e-2: {int((te > 5e-2).sum())}")
++        print(f"ROUTING clear rows: {ce.size}, row err {q(ce)}, >5e-2: {int((ce > 5e-2).sum())}")
++    print(f"SUMMARY case={args.case} ranks={m.N} bad={bad} worst_rel_l2={worst:.3e} tol={args.tol}"
++          f"{' (clear-routing rows)' if clear_err else ''}")
 +    return 0 if bad == 0 else 1
 +
 +

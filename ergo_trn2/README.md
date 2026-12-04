@@ -1,6 +1,6 @@
 # Ergo on Trainium2
 
-Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 3 Dec 2026.
+Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 4 Dec 2026.
 
 The starting point is the Ergo implementation in [sglang-neuron PR #28](https://github.com/sgl-project/sglang-neuron/pull/28)
 (branch `pr/ergo`, head `3bff88e`), written for Trainium3. The port runs it on `trn2.48xlarge` at LNC1: 128 ranks
@@ -16,7 +16,7 @@ the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.com/de
 |---|---|
 | Compile, every serving program, for trn2 | Done |
 | Routed experts (prefill and decode) on trn2 hardware | Numerically correct, 128 ranks |
-| Full prefill layer on trn2 hardware | Blocked by one collective; fix written, in testing |
+| Full prefill layer on trn2 hardware | Runs on 128 ranks. Dense layer correct; MoE layers have a few outlier rows per rank, likely router near-ties (check pending) |
 | Real weights, AgentX c1 to c32 | Not started |
 
 ## What changed for trn2
@@ -58,14 +58,35 @@ of all 8 ranks of each device.
 |---|---|---|---|
 | Decode routed experts, 4 rows | 0 / 128 | 2.3e-4 | 0 |
 | Prefill routed experts, 2048 tokens | 0 / 128 | 2.0e-4 | 0 |
-| Full prefill layer (local, MoE), 16K-token chunk | runtime error before execution | | |
 
 Tolerance 2e-2. Before hardware: in the NKI simulator the MXFP4 dequantize tiles match the reference bit for bit, and a
 one-rank expert MLP is within 2e-2 of a dense numpy reference.
 
-## Current blocker
+#### Full prefill layer
 
-The full layer compiles, but the Neuron runtime refuses one collective when it loads the program:
+One whole layer (`kernels/layer.py` `layer_body`) on all 128 ranks: chunk 0 of a 16384-token prompt, 128 rows a rank.
+The reference is the forward of `modeling_ergo.ErgoDecoderLayer` written out in torch, on the full weights rebuilt
+from the same seeds. Tolerance 3e-2 relative L2 a rank.
+
+| Layer | Bad ranks | Worst rank, relative L2 | Rows off | NaN / Inf |
+|---|---|---|---|---|
+| Dense (local attention, dense FFN) | **0 / 128** | **4.0e-3** | none: every row within 4.4e-3 | 0 |
+| Local (sliding window 512, RoPE, MoE) | 80 / 128 | 5.2e-2 | 3 to 7 a rank, about 0.2 each | 0 |
+| Global (full causal, MoE) | 77 / 128 | 5.3e-2 | 3 to 9 a rank, about 0.2 each | 0 |
+
+The dense layer passing shows that attention (projections, q / k norm, RoPE, sliding-window attention, o_proj), the
+norms and gated residuals, the dense FFN and the collectives that carry them are correct on hardware.
+
+The MoE layers differ from it only in the FFN. Their routed experts matched to 2e-4 with fixed routing (table above),
+and a shared-expert error would touch every row, not a few. The likely cause of the outlier rows is the router: a token
+whose 8th and 9th expert scores nearly tie can pick a different expert on the device than in the reference. With random
+gate weights some tokens tie closely. This is not yet proven. The checker now splits the row errors by routing margin
+(near-tie rows against clear rows) and judges each rank on its clear rows; the rerun of the two MoE layers with it is
+pending.
+
+## Collective limit on trn2 (fixed)
+
+The full layer compiled, but at first the Neuron runtime refused one collective when it loaded the program:
 
 ```
 ENC:__select_mesh_subtype  not a supported operation for mesh (op_type 7) total_sz:0x2000000
@@ -88,8 +109,13 @@ MoE combine: 16384 rows x 1024 columns of bf16 partials (32 MiB) sent over the c
 
 The fix splits that exchange on trn2 into column chunks of at most 16 MiB, each staged contiguous. The same bytes reach
 the same ranks, so the result does not change. `ERGO_A2A_MAX_MB` overrides the limit (0: never split), and trn3 does
-not split. The full-layer hardware check with the fix (local, global and dense layers, compared with a torch
-reference written from the model's `modeling_ergo.py`) is running.
+not split. With it, all three layer types load and run on 128 ranks (results above).
+
+## Next
+
+1. Rerun the local and global MoE layers with the margin-aware checker, to confirm the outlier rows are routing near-ties.
+2. Measure HBM use on a device with the real weights (12 GiB a rank budget).
+3. Real weights end to end, then the AgentX c1 to c32 benchmark.
 
 ## Files
 
