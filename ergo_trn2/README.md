@@ -1,6 +1,6 @@
 # Ergo on Trainium2
 
-Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 4 Dec 2026.
+Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 5 Dec 2026.
 
 The starting point is the Ergo implementation in [sglang-neuron PR #28](https://github.com/sgl-project/sglang-neuron/pull/28)
 (branch `pr/ergo`, head `3bff88e`), written for Trainium3. The port runs it on `trn2.48xlarge` at LNC1: 128 ranks
@@ -8,7 +8,7 @@ The starting point is the Ergo implementation in [sglang-neuron PR #28](https://
 
 The code is [`sglang-neuron-ergo-trn2.patch`](sglang-neuron-ergo-trn2.patch), a diff against `3bff88e`. The same code
 is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.com/debjyotictr-sudo/sglang-neuron/tree/trn2-port)
-(commits `b368991` and `5fdf041`).
+(commits `b368991`, `5fdf041`, `d5c1ca3`, `a35b12d` and `dc48200`).
 
 ## Status
 
@@ -20,8 +20,9 @@ is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.
 | Prefill layer (dense, local, global) on trn2 hardware | Correct, 128 ranks |
 | Prefill segment, 16K tokens, 4 layers, on trn2 hardware | Runs, 128 ranks; correct on clear-routing rows |
 | Decode layer (local, global) on trn2 hardware | Correct, 128 ranks |
-| Decode step, 64 layers, on hardware | Not run (every layer in it passes alone) |
-| Real weights: HBM fit, first tokens | Not started |
+| Real weights served through sglang, 4 slots x 32K, 128 ranks | Runs; both test prompts answered correctly |
+| Decode step, 64 layers, on hardware | Runs inside serving (real weights); not checked against a reference |
+| HBM a rank with real weights, measured | Not yet (the monitor read failed); budget predicts 0.49 GiB free |
 | AgentX c1 to c32 | Not started |
 
 With random weights, a token whose router scores for its 8th and 9th expert nearly tie can pick a different expert on
@@ -42,7 +43,9 @@ leaves trn3 behaviour unchanged.
 - The cross-device MoE combine all_to_all runs as chunks of at most 16 MiB (`kernels/layer.py`).
 - The decode QKV and o_proj all_gathers send from HBM, not SBUF (`decode/proj.py`).
 - The HBM budget uses 12 GiB a rank (trn3: 18 GiB). The MXFP4 weights take about 8.8 GiB a rank, which leaves about
-  3.2 GiB for caches, runtime and programs. This is tight and not yet measured on a device.
+  3.2 GiB for caches, runtime, scratchpad and programs.
+- The scratchpad page is 1408 MiB on trn2 (trn3: 1152 MiB), and the budget bills the scratchpad in whole pages; see
+  [Scratchpad on trn2](#scratchpad-on-trn2) (`models/ergo/launch.py`).
 
 ## Results
 
@@ -127,6 +130,55 @@ local layer's ring on the device that owns the request's slot. Every device retu
 In the global layer the request at 20000 differs by 0.2: its router margin is 4.5e-4, a near tie (flagged by the
 reference before the run). The other rows are within 4.2e-3.
 
+### Real weights, served
+
+The real checkpoint (`Amazon-FMR/Ergo`, MXFP4) packed for 128 ranks and served by the public SGLang-Neuron image
+(sglang `0.5.24.dev413`, the PR's commit) with the port on top, on one `trn2.48xlarge`:
+`examples/ergo/run_server.sh --max-running-requests 4 --context-length 32768`.
+
+| Step | Result |
+|---|---|
+| Server start to healthy, compile included | 14 min |
+| "What is 17 * 23?" (63 prompt tokens, 43 out) | 391, in 7.4 s |
+| Needle in a 21,793-token log | `7319-KESTREL-42` (the planted code) |
+| Both prompts | 31.4 s |
+| HBM a rank | Not measured (neuron-monitor output did not parse) |
+
+Both answers open with a short reasoning preamble before the answer. This run stated the page and extent as
+environment variables; `dc48200` makes them the trn2 defaults, not yet run on a device.
+
+### Scratchpad on trn2
+
+The first real-weight launch at 4 x 32K loaded its weights and its first program, then failed loading the next:
+
+```
+TDRV:log_dev_mem  Failed to allocate 1.125GB (alignment: 4.000MB, usage: shared scratchpad) on ND 6:NC 7
+TDRV:tdrv_scratchpad_reserve  Failed to allocate virtual scratchpad!
+```
+
+The runtime reserves one scratchpad a rank, the largest loaded program's intermediate tensors rounded up to whole
+pages. The PR sizes the page (1152 MiB) for the trn3 programs, which need 1089 MiB. The trn2 programs need more,
+because the dequantize path keeps the hidden slots and the gathered rows in bf16 (measured from the compiled NEFFs,
+largest `def.json` virtual-buffer extent):
+
+| Program | Scratchpad extent |
+|---|---|
+| Prefill segment 16K, first chunk | 1286 MiB |
+| Prefill segment 16K, later chunk | 1380 MiB |
+| First token | 8 MiB |
+
+At the 1152 MiB page that is two pages, 2.25 GiB a rank, which no slots x context fits in 12 GiB. A 1408 MiB page
+holds it in one. The budget now bills whole pages of the platform's extent:
+
+| Slots x context | Weights | Caches | Runtime | Scratchpad | Programs | Free |
+|---|---|---|---|---|---|---|
+| 4 x 32K | 8.83 | 0.26 | 0.60 | 1.45 | 0.37 | 0.49 |
+| 2 x 32K | 8.83 | 0.18 | 0.60 | 1.45 | 0.37 | 0.57 |
+| 1 x 16K | 8.83 | 0.12 | 0.60 | 1.45 | 0.37 | 0.63 |
+
+GiB a rank, predicted; a launch keeps 0.25 GiB free. Too little is left for the resume and small prefill programs
+(they need 0.75 GiB free), so the launch leaves them off.
+
 ### Router near-ties
 
 Each MoE layer routes a token to the 8 experts with the highest biased scores. When the 8th and 9th scores are closer
@@ -181,9 +233,11 @@ bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go 
 
 ## Next
 
-1. Real weights on a trn2: HBM use a rank against the 12 GiB budget, then a short prompt through the prefill segment,
-   the first-token program and a few decode steps.
-2. Serving through sglang, then the AgentX c1 to c32 benchmark.
+1. A short trn2 run with no extra settings: confirms the 1408 MiB default page and measures HBM a rank against the
+   budget (the compile cache from this run is kept, so it should start faster).
+2. The AgentX c1 to c32 benchmark at 4 x 32K.
+3. Longer contexts: past 32K the caches grow and the 0.49 GiB margin shrinks; 4 x 64K or more needs HBM back from
+   the scratchpad or the runtime.
 
 ## Files
 
@@ -199,6 +253,8 @@ Inside the patch:
 | `sglang_neuron/models/ergo/kernels/moe_device.py`, `decode/moe.py` | Prefill and decode routed experts on the trn2 path |
 | `sglang_neuron/models/ergo/kernels/layer.py` | Chunked cross-device all_to_all on trn2 |
 | `sglang_neuron/models/ergo/decode/proj.py` | Decode projection all_gathers through HBM on trn2 |
+| `sglang_neuron/models/ergo/launch.py` | trn2 scratchpad page and extent; budget in whole pages |
+| `sglang_neuron/env_registry.py` | The page and extent variables |
 | `tools/kernels/ergo_*_compile.py` | Compile a kernel, a layer or a whole program for trn2 without a device |
 | `tools/kernels/ergo_cc_audit.py` | Every collective of a serving program, with its group and size |
 | `tools/device/ergo_layer_device_check.py`, `check_layer_device.py` | Prefill layer and segment on 128 ranks, torch reference |
