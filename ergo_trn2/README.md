@@ -1,6 +1,6 @@
 # Ergo on Trainium2
 
-Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 5 Dec 2026.
+Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 7 Dec 2026.
 
 The starting point is the Ergo implementation in [sglang-neuron PR #28](https://github.com/sgl-project/sglang-neuron/pull/28)
 (branch `pr/ergo`, head `3bff88e`), written for Trainium3. The port runs it on `trn2.48xlarge` at LNC1: 128 ranks
@@ -20,9 +20,9 @@ is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.
 | Prefill layer (dense, local, global) on trn2 hardware | Correct, 128 ranks |
 | Prefill segment, 16K tokens, 4 layers, on trn2 hardware | Runs, 128 ranks; correct on clear-routing rows |
 | Decode layer (local, global) on trn2 hardware | Correct, 128 ranks |
-| Real weights served through sglang, 4 slots x 32K, 128 ranks | Runs; both test prompts answered correctly |
+| Real weights served through sglang, 4 slots x 32K, 128 ranks | Runs with the trn2 defaults; both test prompts answered correctly |
 | Decode step, 64 layers, on hardware | Runs inside serving (real weights); not checked against a reference |
-| HBM a rank with real weights, measured | Not yet (the monitor read failed); budget predicts 0.49 GiB free |
+| HBM a rank with real weights, measured | Scratchpad only: 1.375 GiB, one 1408 MiB page; the total not yet (budget predicts 0.49 GiB free) |
 | AgentX c1 to c32 | Not started |
 
 With random weights, a token whose router scores for its 8th and 9th expert nearly tie can pick a different expert on
@@ -142,10 +142,23 @@ The real checkpoint (`Amazon-FMR/Ergo`, MXFP4) packed for 128 ranks and served b
 | "What is 17 * 23?" (63 prompt tokens, 43 out) | 391, in 7.4 s |
 | Needle in a 21,793-token log | `7319-KESTREL-42` (the planted code) |
 | Both prompts | 31.4 s |
-| HBM a rank | Not measured (neuron-monitor output did not parse) |
+| HBM a rank | Scratchpad 1.375 GiB on every core; the total not measured |
 
-Both answers open with a short reasoning preamble before the answer. This run stated the page and extent as
-environment variables; `dc48200` makes them the trn2 defaults, not yet run on a device.
+Both answers open with a short reasoning preamble before the answer.
+
+The first run (4 Dec) stated the page and extent as environment variables. A second run (5 Dec) at `dc48200` set
+neither: the server took the 1408 MiB page on its own, became healthy in 18 min (the compile cache reused) and gave
+the same answers in the same times (391 in 7.4 s; the needle; 31.4 s for both). The driver's per-core counters
+(`/sys/devices/virtual/neuron_device/*/neuron_core*/stats/memory_usage/device_mem`) showed the shared scratchpad at
+1.375 GiB on all 128 cores, one 1408 MiB page, and the KV caches logged 0.26 GiB a rank, both as the budget has them.
+The weights and caches are not in those per-core counters, and `neuron-monitor` was not on the job's `PATH`, so the
+total a rank is still the budget's figure, not a measurement.
+
+**Compile cache stamp.** A compile cache built before `dc48200` is refused at launch: the server stamps each cache
+root with a digest of the NKI kernel sources (`KERNEL_SOURCES`), and that digest covers `models/ergo/launch.py`
+(the model catalog imports it, and kernel code imports the catalog). `dc48200` changes only the page defaults there,
+and the page is in each compiled program's own cache key, so such a cache is still valid; restamp it with
+`python -m sglang_neuron.backend.compile_cache stamp <cache>/neff <cache>/hlo` from the `dc48200` checkout.
 
 ### Scratchpad on trn2
 
@@ -233,8 +246,8 @@ bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go 
 
 ## Next
 
-1. A short trn2 run with no extra settings: confirms the 1408 MiB default page and measures HBM a rank against the
-   budget (the compile cache from this run is kept, so it should start faster).
+1. HBM a rank, the total, against the budget: `neuron-monitor` by its full path, or the driver's device-level counters
+   (the per-core ones hold only the scratchpad). It can ride along with the next run.
 2. The AgentX c1 to c32 benchmark at 4 x 32K.
 3. Longer contexts: past 32K the caches grow and the 0.49 GiB margin shrinks; 4 x 64K or more needs HBM back from
    the scratchpad or the runtime.

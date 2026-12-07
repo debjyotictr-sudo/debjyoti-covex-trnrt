@@ -3,7 +3,7 @@
 ## Ergo on Trainium2 (this branch)
 
 This branch carries the port of Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`: 128 ranks at LNC1, MoE EP16 x TP8,
-from the Trainium3 implementation in sglang-neuron PR #28. Status on 5 Dec 2026, with the full results in
+from the Trainium3 implementation in sglang-neuron PR #28. Status on 7 Dec 2026, with the full results in
 [ergo_trn2/README.md](ergo_trn2/README.md):
 
 | Item | Status |
@@ -13,7 +13,8 @@ from the Trainium3 implementation in sglang-neuron PR #28. Status on 5 Dec 2026,
 | Prefill layer (dense, local, global) on trn2 hardware, 128 ranks | Correct: 0 / 128 bad ranks; MoE outlier rows are router near-ties |
 | Prefill segment 16K (4 layers) on trn2 hardware, 128 ranks | Runs; correct on clear-routing rows (max 2.8e-2) |
 | Decode layer (local, global) on trn2 hardware, 128 ranks | Correct: 0 / 64 bad results each, worst 4.2e-3 |
-| Real weights served through sglang, 4 slots x 32K | Runs; both test prompts correct (17 x 23 = 391, 21.8K-token needle) |
+| Real weights served through sglang, 4 slots x 32K | Runs with the trn2 defaults; both test prompts correct (17 x 23 = 391, 21.8K-token needle) |
+| HBM a rank, real weights | Scratchpad 1.375 GiB (one 1408 MiB page); total not yet measured |
 | AgentX c1 to c32 | Not started |
 
 ## GLM-5.3-Flash AgentX Baseline Curve
