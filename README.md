@@ -14,8 +14,9 @@ from the Trainium3 implementation in sglang-neuron PR #28. Status on 7 Dec 2026,
 | Prefill segment 16K (4 layers) on trn2 hardware, 128 ranks | Runs; correct on clear-routing rows (max 2.8e-2) |
 | Decode layer (local, global) on trn2 hardware, 128 ranks | Correct: 0 / 64 bad results each, worst 4.2e-3 |
 | Real weights served through sglang, 4 slots x 32K | Runs with the trn2 defaults; both test prompts correct (17 x 23 = 391, 21.8K-token needle) |
-| HBM a rank, real weights | Scratchpad 1.375 GiB (one 1408 MiB page); total not yet measured |
-| AgentX c1 to c32 | Not started |
+| HBM a rank, real weights | 11.28 of 12 GiB at 4 x 32K (0.72 free) |
+| 8K/1K fixed length | c1: 7.0 tokens/s a user, 3.6 s TTFT; c2 to c16 running |
+| AgentX | Not runnable at 32K (219K tokens a request on average); trn2 tops out at 64K a request |
 
 ## GLM-5.3-Flash AgentX Baseline Curve
 

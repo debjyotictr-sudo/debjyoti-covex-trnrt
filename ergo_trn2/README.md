@@ -22,8 +22,9 @@ is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.
 | Decode layer (local, global) on trn2 hardware | Correct, 128 ranks |
 | Real weights served through sglang, 4 slots x 32K, 128 ranks | Runs with the trn2 defaults; both test prompts answered correctly |
 | Decode step, 64 layers, on hardware | Runs inside serving (real weights); not checked against a reference |
-| HBM a rank with real weights, measured | Scratchpad only: 1.375 GiB, one 1408 MiB page; the total not yet (budget predicts 0.49 GiB free) |
-| AgentX c1 to c32 | Not started |
+| HBM a rank with real weights, measured | 11.28 of 12 GiB at 4 x 32K (0.72 free; the budget predicts 0.49) |
+| 8K/1K fixed length (InferenceX's client) | c1: 7.0 tokens/s a user, 3.6 s to the first token; c2 to c16 running |
+| AgentX | Not runnable at 32K: no trace fits (a request averages 219K tokens); see [AgentX](#agentx) |
 
 With random weights, a token whose router scores for its 8th and 9th expert nearly tie can pick a different expert on
 the device than in the reference (about 0.2 relative error on that row). The checks report those rows apart and judge
@@ -142,7 +143,7 @@ The real checkpoint (`Amazon-FMR/Ergo`, MXFP4) packed for 128 ranks and served b
 | "What is 17 * 23?" (63 prompt tokens, 43 out) | 391, in 7.4 s |
 | Needle in a 21,793-token log | `7319-KESTREL-42` (the planted code) |
 | Both prompts | 31.4 s |
-| HBM a rank | Scratchpad 1.375 GiB on every core; the total not measured |
+| HBM a rank | 11.28 of 12 GiB (neuron-monitor, 7 Dec) |
 
 Both answers open with a short reasoning preamble before the answer.
 
@@ -151,14 +152,52 @@ neither: the server took the 1408 MiB page on its own, became healthy in 18 min 
 the same answers in the same times (391 in 7.4 s; the needle; 31.4 s for both). The driver's per-core counters
 (`/sys/devices/virtual/neuron_device/*/neuron_core*/stats/memory_usage/device_mem`) showed the shared scratchpad at
 1.375 GiB on all 128 cores, one 1408 MiB page, and the KV caches logged 0.26 GiB a rank, both as the budget has them.
-The weights and caches are not in those per-core counters, and `neuron-monitor` was not on the job's `PATH`, so the
-total a rank is still the budget's figure, not a measurement.
+The weights and caches are in neither the per-core nor the device-level driver counters. `neuron-monitor`
+(`/opt/aws/neuron/bin`) measured the total on 7 Dec, after a cold start of 14 min: 11.28 GiB on every one of the 128
+ranks at 4 x 32K (0.72 GiB free), and 11.20-11.21 GiB at 4 x 16K. The budget predicts 11.51 GiB at 4 x 32K, so it is
+about 0.23 GiB conservative.
 
 **Compile cache stamp.** A compile cache built before `dc48200` is refused at launch: the server stamps each cache
 root with a digest of the NKI kernel sources (`KERNEL_SOURCES`), and that digest covers `models/ergo/launch.py`
 (the model catalog imports it, and kernel code imports the catalog). `dc48200` changes only the page defaults there,
 and the page is in each compiled program's own cache key, so such a cache is still valid; restamp it with
 `python -m sglang_neuron.backend.compile_cache stamp <cache>/neff <cache>/hlo` from the `dc48200` checkout.
+
+### 8K/1K fixed length
+
+InferenceX's fixed_seq client at commit `47cdc9d0`, with the arguments of `benchmarks/fixed_seq/client.sh` (8,192 /
+1,024 tokens, range ratio 0.8, 10 x C prompts, 2 x C warmups, EOS ignored), against the served checkpoint on one
+`trn2.48xlarge` (7 Dec, `dc48200`, Neuron SDK 2.33.1 DLAMI, the public SGLang-Neuron image). The client ran on 48 CPUs
+of the same host; the score is over 16 chips (the whole instance), not the 8 of a GLM engine.
+
+An aggregated Ergo server compiles one decode batch, its slot count, so every decode step runs at that batch: c1, c2
+and c4 ran on a 4-slot server (16K context), c8 and c16 on a 16-slot one. 32 slots at 16K do not fit a rank's HBM.
+
+| Point | Requests | TTFT p50 | TPOT p50 / p90 | Tokens / s a user (p90) | Total tokens / s a chip |
+|---|---|---|---|---|---|
+| c1 | 10 / 10 | 3.60 s | 139.6 / 141.8 ms | 7.05 | 3.91 |
+| c2, c4, c8, c16 | running | | | | |
+
+Mean input 7,397 tokens, mean output 930. Nothing is tuned yet: the c1 decode runs the batch-4 step.
+
+### AgentX
+
+AgentX replays coding-agent traces: 393 traces, 98,827 requests, 21.6 billion input tokens (219K a request on average),
+the largest trace peaking at 996,579 tokens. With `--max-context-length 30000` the harness kept none of the 393 and
+stopped before its first request (7 Dec, c1 and c4). The HBM budget bounds a request's context on trn2:
+
+| Slots x context | Caches | Programs | Free (budget) | Launches |
+|---|---|---|---|---|
+| 4 x 32K | 0.26 | 0.37 | 0.49 (0.72 measured) | Yes |
+| 1 x 64K | 0.18 | 0.60 | 0.34 | Yes |
+| 2 x 64K | 0.26 | 0.60 | 0.26 | Yes |
+| 1 x 128K | 0.26 | 0.83 | 0.03 | No |
+| 1 x 256K | 0.42 | 0.83 | -0.13 | No |
+| 16 x 16K | 0.42 | 0.37 | 0.33 | Yes |
+
+GiB a rank; weights 8.83, runtime 0.60 and scratchpad 1.45 in every row, and a launch keeps 0.25 GiB free. The caches
+are small (20 MiB a rank a 16K page); what grows with the context is the prefill programs, two more of 0.115 GiB for
+each context tier. Even the harness's 256K variant of the traces needs HBM back from the scratchpad or the programs.
 
 ### Scratchpad on trn2
 
@@ -246,11 +285,10 @@ bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go 
 
 ## Next
 
-1. HBM a rank, the total, against the budget: `neuron-monitor` by its full path, or the driver's device-level counters
-   (the per-core ones hold only the scratchpad). It can ride along with the next run.
-2. The AgentX c1 to c32 benchmark at 4 x 32K.
-3. Longer contexts: past 32K the caches grow and the 0.49 GiB margin shrinks; 4 x 64K or more needs HBM back from
-   the scratchpad or the runtime.
+1. The rest of the 8K/1K points (c2, c4, c8, c16), running.
+2. Longer contexts, which AgentX needs: HBM back from the scratchpad (1.45 GiB) or the per-tier prefill programs, or a
+   split prefill / decode deployment; at present a trn2 rank tops out at 64K a request.
+3. The budget's runtime figure against the measured 0.23 GiB of slack, which would admit 1 x 128K.
 
 ## Files
 
