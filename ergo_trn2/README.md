@@ -1,6 +1,6 @@
 # Ergo on Trainium2
 
-Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 7 Dec 2026.
+Status of porting Amazon Ergo (1.1T MoE, MXFP4) to `trn2.48xlarge`, 8 Dec 2026.
 
 The starting point is the Ergo implementation in [sglang-neuron PR #28](https://github.com/sgl-project/sglang-neuron/pull/28)
 (branch `pr/ergo`, head `3bff88e`), written for Trainium3. The port runs it on `trn2.48xlarge` at LNC1: 128 ranks
@@ -23,7 +23,7 @@ is on the `trn2-port` branch of [debjyotictr-sudo/sglang-neuron](https://github.
 | Real weights served through sglang, 4 slots x 32K, 128 ranks | Runs with the trn2 defaults; both test prompts answered correctly |
 | Decode step, 64 layers, on hardware | Runs inside serving (real weights); not checked against a reference |
 | HBM a rank with real weights, measured | 11.28 of 12 GiB at 4 x 32K (0.72 free; the budget predicts 0.49) |
-| 8K/1K fixed length (InferenceX's client) | c1: 7.0 tokens/s a user, 3.6 s to the first token; c2 to c16 running |
+| 8K/1K fixed length (InferenceX's client), c1 to c16 | Done, 310 / 310 requests: 3.9 to 25.1 tokens/s a chip, 7.1 to 2.9 tokens/s a user; see [8K/1K fixed length](#8k1k-fixed-length) |
 | AgentX | Not runnable at 32K: no trace fits (a request averages 219K tokens); see [AgentX](#agentx) |
 
 With random weights, a token whose router scores for its 8th and 9th expert nearly tie can pick a different expert on
@@ -173,12 +173,20 @@ of the same host; the score is over 16 chips (the whole instance), not the 8 of 
 An aggregated Ergo server compiles one decode batch, its slot count, so every decode step runs at that batch: c1, c2
 and c4 ran on a 4-slot server (16K context), c8 and c16 on a 16-slot one. 32 slots at 16K do not fit a rank's HBM.
 
-| Point | Requests | TTFT p50 | TPOT p50 / p90 | Tokens / s a user (p90) | Total tokens / s a chip |
-|---|---|---|---|---|---|
-| c1 | 10 / 10 | 3.60 s | 139.6 / 141.8 ms | 7.05 | 3.91 |
-| c2, c4, c8, c16 | running | | | | |
+| Point | Server (decode batch) | Requests | Time to first token, p50 / p90 | Time per output token, p50 / p90 | Tokens / s a user (p90) | Total tokens / s a chip | Output tokens / s a chip |
+|---|---|---|---|---|---|---|---|
+| c1 | 4 slots | 10 / 10 | 3.60 / 3.75 s | 139.6 / 141.8 ms | 7.05 | 3.91 | 0.44 |
+| c2 | 4 slots | 20 / 20 | 3.85 / 4.33 s | 161.2 / 163.1 ms | 6.13 | 6.73 | 0.76 |
+| c4 | 4 slots | 40 / 40 | 10.65 / 32.37 s | 185.3 / 188.7 ms | 5.30 | 10.66 | 1.19 |
+| c8 | 16 slots | 80 / 80 | 3.96 / 7.47 s | 262.4 / 268.1 ms | 3.73 | 16.47 | 1.85 |
+| c16 | 16 slots | 160 / 160 | 10.43 / 32.33 s | 329.9 / 341.5 ms | 2.93 | 25.09 | 2.78 |
 
-Mean input 7,397 tokens, mean output 930. Nothing is tuned yet: the c1 decode runs the batch-4 step.
+Inputs averaged 7,310 to 7,399 tokens and outputs 915 to 935. Tokens / s a user is 1,000 / the p90 time per output
+token. Every point's decode runs its server's one batch (4 or 16), so c1 and c2 pay for the batch-4 step and c8 for the
+batch-16 one. The time to the first token jumps where every slot is busy (c4 on the 4-slot server, c16 on the 16-slot
+one): a new 7K-token prompt waits for a slot and its prefill runs between the other requests' decode steps. HBM a rank:
+11.20 GiB on the 4-slot server, 11.44 GiB on the 16-slot one. At SemiAnalysis's $0.58 a chip-hour that is 0.024 (c1) to
+0.156 (c16) million tokens a dollar. Nothing is tuned yet.
 
 ### AgentX
 
@@ -285,7 +293,8 @@ bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go 
 
 ## Next
 
-1. The rest of the 8K/1K points (c2, c4, c8, c16), running.
+1. Decode speed: the 64-layer step takes 140 ms at batch 4 and 330 ms at batch 16 on trn2; the two trn3 speed options
+   off on trn2 (the fixed-offset page loop, the pipelined MoE finalize) are where to start.
 2. Longer contexts, which AgentX needs: HBM back from the scratchpad (1.45 GiB) or the per-tier prefill programs, or a
    split prefill / decode deployment; at present a trn2 rank tops out at 64K a request.
 3. The budget's runtime figure against the measured 0.23 GiB of slack, which would admit 1 x 128K.
