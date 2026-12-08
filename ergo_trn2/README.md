@@ -188,6 +188,32 @@ one): a new 7K-token prompt waits for a slot and its prefill runs between the ot
 11.20 GiB on the 4-slot server, 11.44 GiB on the 16-slot one. At SemiAnalysis's $0.58 a chip-hour that is 0.024 (c1) to
 0.156 (c16) million tokens a dollar. Nothing is tuned yet.
 
+#### Against the GLM-5.3-Flash baseline
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ergo-vs-glm-8k1k-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="ergo-vs-glm-8k1k-light.png">
+    <img alt="8K/1K fixed length, total tokens per dollar against P90 interactivity at AWS Capacity Block prices: Ergo on 16 trn2 chips against the GLM-5.3-Flash trn2 baseline on 8 chips" src="ergo-vs-glm-8k1k-light.png" width="788">
+  </picture>
+</p>
+
+Both curves use the same recipe and price: InferenceX's 8K/1K client with MTP off, at AWS's Capacity Block rate of
+$2.235 a chip-hour. GLM's points are the published `fixed-off-*` ones ([docs/RESULTS.md](../docs/RESULTS.md#8k1k-fixed-length-mtp-off-on-every-system),
+8 chips an engine). Tokens per dollar is per chip-hour, so the 8- and 16-chip engines compare directly. The y axis is
+log scale.
+
+| Users | GLM: tokens / s a user (p90), tokens per $ | Ergo: tokens / s a user (p90), tokens per $ | Ergo against GLM |
+|---|---|---|---|
+| c1 | 39.9, 69K | 7.05, 6.3K | 5.7x slower a user, 11x fewer tokens per $ |
+| c2 | 37.1, 129K | 6.13, 10.8K | 6.1x slower, 12x fewer |
+| c4 | 33.5, 233K | 5.30, 17.2K | 6.3x slower, 13.5x fewer |
+| c8 | 27.6, 393K | 3.73, 26.5K | 7.4x slower, 15x fewer |
+| c16 | 17.2, 497K | 2.93, 40.4K | 5.9x slower, 12x fewer |
+
+Ergo is a 1.1T model against GLM's 320B, served untuned at LNC1, so this is a baseline, not a like-for-like engine
+comparison. The curve has GLM's shape, lower and to the left; decode speed ([Next](#next)) is what moves it.
+
 ### AgentX
 
 AgentX replays coding-agent traces: 393 traces, 98,827 requests, 21.6 billion input tokens (219K a request on average),
@@ -304,6 +330,7 @@ bf16; o_proj: an [8, 64] fp32 tile), a trn3 latency option. On trn2 both now go 
 | Path | What it is |
 |---|---|
 | [`sglang-neuron-ergo-trn2.patch`](sglang-neuron-ergo-trn2.patch) | The port, as a diff against sglang-neuron `3bff88e` |
+| [`ergo-vs-glm-8k1k-light.png`](ergo-vs-glm-8k1k-light.png), [`ergo-vs-glm-8k1k-dark.png`](ergo-vs-glm-8k1k-dark.png) | 8K/1K curve: Ergo against the GLM-5.3-Flash baseline |
 
 Inside the patch:
 
